@@ -1,0 +1,3 @@
+Date,BU_ID,BU_Name,Category,Revenue,Target_Revenue,EBITDA,Net_Profit,Operating_In,Operating_Out,Predicted_Revenue,Budget,Cost_Change_Percentage,OCR_Confidence
+2026-04-01,MAN-001,Zamil Manufacturing,HVAC,50000,45000,12000,8000,60000,40000,48000,42000,5,0.98
+2026-04-02,MAN-001,Zamil Manufacturing,HVAC,15000,20000,3000,1500,20000,25000,18000,22000,-2,0.95

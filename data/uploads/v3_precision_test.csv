@@ -1,0 +1,3 @@
+Date,BU_ID,BU_Name,Net_Revenue,Target_Revenue,Forecast_Revenue,COGS,OpEx,Fixed_Cost,Variable_Cost,Cash_Inflow,Cash_Outflow,Receivables,Payables,Inventory,Credit_Sales,Credit_Purchases,Travel_Exp
+2026-05-01,ZML-001,Zamil Steel,100000,95000,102000,40000,20000,10000,5000,110000,90000,25000,15000,30000,5000,2000,2000
+2026-06-01,ZML-001,Zamil Steel,120000,115000,118000,45000,22000,11000,7000,115000,95000,30000,18000,35000,7000,3000,5000
