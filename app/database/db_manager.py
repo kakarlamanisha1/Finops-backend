@@ -1,10 +1,11 @@
 import sqlite3
 import os
 import re
+import json
+import time
 from typing import List, Dict, Any
 
 # Absolute database path for the entire application (root data folder)
-# __file__ is app/database/db_manager.py, so we go up 3 levels to reach the root
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DB_PATH = os.path.join(BASE_DIR, "data", "finops.db")
 
@@ -18,10 +19,12 @@ RAW_COLUMNS = [
     "Credit_Sales", "Credit_Purchases",
 ]
 
-# ─── Insights table columns ───────────────────────────────────────────────────
+# ─── Master Insights Table Columns (V6 - Elite Grade) ────────────────────────
 INSIGHTS_COLUMNS = [
     "Date", "BU_ID", "Processing_Status",
     "Net_Revenue", "Target_Revenue", "Forecast_Revenue",
+    "Forecast_Lower", "Forecast_Upper", "Forecast_Uncertainty",
+    "Forecast_Explanation", "Feature_Importance",
     "Revenue_vs_Target_Percentage",
     "EBITDA", "EBITDA_Percentage",
     "Net_Profit", "Net_Profit_Percentage", "Margin_Bridge",
@@ -29,75 +32,97 @@ INSIGHTS_COLUMNS = [
     "Receivables", "Payables", "Inventory",
     "Working_Capital", "DSO", "DPO", "Inventory_Days",
     "COGS", "OpEx", "Fixed_Cost", "Variable_Cost", "Travel_Exp",
-    "Anomaly_Travel_Flag",
+    "Anomaly_Travel_Flag", "Anomaly_Structural_Flag",
     "Forecast_Accuracy", "Variance_Amount", "Variance_Percentage",
     "Risk_Severity", "Risk_Alert_Type", "Risk_Description",
-    "Revenue_Growth_Percentage",
-    "Scenario_Profit_Impact",
-    "Data_Confidence_Score",
-    "AI_Summary",
+    "Revenue_Growth_Percentage", "Scenario_Profit_Impact",
+    "Data_Confidence_Score", "OCR_Confidence", "AI_Summary"
 ]
 
+COL_TYPES = {
+    "Date": "TEXT", "BU_ID": "TEXT", "Processing_Status": "TEXT",
+    "Forecast_Explanation": "TEXT", "Feature_Importance": "TEXT",
+    "Liquidity_Status": "TEXT", "Risk_Severity": "TEXT",
+    "Risk_Alert_Type": "TEXT", "Risk_Description": "TEXT",
+    "AI_Summary": "TEXT", "Anomaly_Travel_Flag": "INTEGER DEFAULT 0",
+    "Anomaly_Structural_Flag": "INTEGER DEFAULT 0"
+}
+
+# Text columns that should default to None/NULL (not 0)
+TEXT_COLS = {
+    "Date", "BU_ID", "Processing_Status", "Forecast_Explanation",
+    "Feature_Importance", "Liquidity_Status", "Risk_Severity",
+    "Risk_Alert_Type", "Risk_Description", "AI_Summary",
+}
+# Columns that should truly allow NULL numeric (not default 0)
+NULLABLE_NUMERIC_COLS = {
+    "Forecast_Accuracy", "Data_Confidence_Score", "OCR_Confidence",
+}
 
 def _safe_table_name(bu_name: str) -> str:
     """Sanitize BU name into a safe SQLite table name prefix."""
     safe = re.sub(r"[^a-zA-Z0-9_]", "_", bu_name.strip()).lower()
     return safe
 
-
 class DatabaseManager:
-    """
-    Single-DB architecture: one finops.db, dynamic tables per BU.
-
-    Table naming:
-        Raw data  → {bu}_raw        e.g. sales_raw
-        Insights  → {bu}_insights   e.g. sales_insights
-    """
-
     def __init__(self):
         os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
         self._init_db()
 
-    # ─── Connection ──────────────────────────────────────────────────────────
-
     def _conn(self):
-        conn = sqlite3.connect(DB_PATH, timeout=30.0)
+        conn = sqlite3.connect(DB_PATH, timeout=20.0)
         conn.row_factory = sqlite3.Row
-        # Ensure WAL mode
-        conn.execute("PRAGMA journal_mode=WAL;")
-        
-        # ─── Self-Healing Bootstrap ───
-        # Ensure the registry exists on every connection attempt
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS _bu_registry (
-                bu_name      TEXT PRIMARY KEY,
-                table_prefix TEXT NOT NULL,
-                created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                last_upload  TIMESTAMP,
-                last_analyse TIMESTAMP
-            )
-        """)
-        conn.commit()
         return conn
 
-    # ─── Bootstrap ───────────────────────────────────────────────────────────
-
     def _init_db(self):
-        """Create the metadata registry table on first run."""
         with self._conn() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS _bu_registry (
                     bu_name      TEXT PRIMARY KEY,
                     table_prefix TEXT NOT NULL,
                     created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     last_upload  TIMESTAMP,
-                    last_analyse TIMESTAMP
+                    last_analyse TIMESTAMP,
+                    last_accuracy REAL,
+                    performance_metadata TEXT
                 )
             """)
+            # Ensure V6 registry columns
+            try:
+                conn.execute("ALTER TABLE _bu_registry ADD COLUMN last_accuracy REAL")
+                conn.execute("ALTER TABLE _bu_registry ADD COLUMN performance_metadata TEXT")
+            except: pass
             conn.commit()
-            print(f" [DB] Initialized at: {DB_PATH}")
+        self._migrate()
 
-    # ─── Registry helpers ─────────────────────────────────────────────────────
+    def _migrate_table(self, table_name: str):
+        """Self-healing migration for specific tables."""
+        REQUIRED = [
+            ("Anomaly_Structural_Flag", "INTEGER DEFAULT 0"),
+            ("Forecast_Lower", "REAL DEFAULT 0.0"),
+            ("Forecast_Upper", "REAL DEFAULT 0.0"),
+            ("Forecast_Uncertainty", "REAL DEFAULT 0.0"),
+            ("Forecast_Explanation", "TEXT"),
+            ("Feature_Importance", "TEXT"),
+        ]
+        with self._conn() as conn:
+            try:
+                cursor = conn.execute(f"PRAGMA table_info(\"{table_name}\")")
+                existing = [c[1] for c in cursor.fetchall()]
+                for col, ctype in REQUIRED:
+                    if col not in existing:
+                        conn.execute(f"ALTER TABLE \"{table_name}\" ADD COLUMN \"{col}\" {ctype}")
+                        print(f" [DB] Migrated \"{table_name}\": Added {col}")
+            except Exception as e:
+                print(f" [DB] Migration error for \"{table_name}\": {e}")
+            conn.commit()
+
+    def _migrate(self):
+        with self._conn() as conn:
+            cursor = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND (name LIKE '%_insights' OR name LIKE '%_forecasts')")
+            for row in cursor.fetchall():
+                self._migrate_table(row[0])
 
     def register_bu(self, bu_name: str):
         prefix = _safe_table_name(bu_name)
@@ -108,188 +133,104 @@ class DatabaseManager:
                 ON CONFLICT(bu_name) DO UPDATE SET last_upload = CURRENT_TIMESTAMP
             """, (bu_name, prefix))
             conn.commit()
+        
+        # Ensure tables exist with V6 schema
+        self._create_structured_table(f"{prefix}_raw", RAW_COLUMNS, "Date, BU_ID")
+        self._create_structured_table(f"{prefix}_insights", INSIGHTS_COLUMNS, "Date, BU_ID")
+        self._create_structured_table(f"{prefix}_forecasts", INSIGHTS_COLUMNS, "Date, BU_ID")
         return prefix
 
-    def mark_analysed(self, bu_name: str):
+    def _create_structured_table(self, table_name: str, cols: List[str], pk: str):
         with self._conn() as conn:
-            conn.execute("""
-                UPDATE _bu_registry SET last_analyse = CURRENT_TIMESTAMP WHERE bu_name = ?
-            """, (bu_name,))
+            ddl = []
+            for c in cols:
+                ctype = COL_TYPES.get(c, "REAL DEFAULT 0.0")
+                if c in pk.split(", "): ctype = "TEXT"
+                ddl.append(f"\"{c}\" {ctype}")
+            
+            sql = f"CREATE TABLE IF NOT EXISTS \"{table_name}\" ({', '.join(ddl)}, PRIMARY KEY ({pk}))"
+            conn.execute(sql)
             conn.commit()
+        self._migrate_table(table_name)
 
-    def list_bus(self) -> List[str]:
-        """Return all registered BU names (ones with raw data uploaded)."""
-        with self._conn() as conn:
-            rows = conn.execute(
-                "SELECT bu_name FROM _bu_registry ORDER BY bu_name"
-            ).fetchall()
-        return [r["bu_name"] for r in rows]
-
-    def list_analysed_bus(self) -> List[str]:
-        """Return BU names that have been analysed (insights table exists)."""
-        with self._conn() as conn:
-            rows = conn.execute(
-                "SELECT bu_name FROM _bu_registry WHERE last_analyse IS NOT NULL ORDER BY bu_name"
-            ).fetchall()
-        return [r["bu_name"] for r in rows]
-
-    def get_prefix(self, bu_name: str) -> str | None:
-        with self._conn() as conn:
-            row = conn.execute(
-                "SELECT table_prefix FROM _bu_registry WHERE bu_name = ?", (bu_name,)
-            ).fetchone()
-        return row["table_prefix"] if row else None
-
-    # ─── Table creation ───────────────────────────────────────────────────────
-
-    def _ensure_raw_table(self, prefix: str):
-        """Create {prefix}_raw table if it doesn't exist."""
-        table = f"{prefix}_raw"
-        cols_ddl = ",\n    ".join(
-            f"{c} TEXT" if c in ("Date", "BU_ID", "BU_Name") else f"{c} REAL DEFAULT 0.0"
-            for c in RAW_COLUMNS
-        )
-        with self._conn() as conn:
-            conn.execute(f"""
-                CREATE TABLE IF NOT EXISTS {table} (
-                    {cols_ddl},
-                    Created_At TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    PRIMARY KEY (Date, BU_ID)
-                )
-            """)
-            conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{prefix}_raw_date ON {table} (Date)")
-            conn.commit()
-        return table
-
-    def _ensure_insights_table(self, prefix: str):
-        """Create {prefix}_insights table if it doesn't exist."""
-        table = f"{prefix}_insights"
-        return self._create_structured_table(prefix, table)
-
-    def _ensure_forecasts_table(self, prefix: str):
-        """Create {prefix}_forecasts table if it doesn't exist."""
-        table = f"{prefix}_forecasts"
-        return self._create_structured_table(prefix, table)
-
-    def _create_structured_table(self, prefix: str, table: str):
-        """Internal helper to create identical schema for insights/forecasts."""
-        type_map = {
-            "Date": "TEXT", "BU_ID": "TEXT", "Processing_Status": "TEXT",
-            "Liquidity_Status": "TEXT", "Risk_Severity": "TEXT",
-            "Risk_Alert_Type": "TEXT", "Risk_Description": "TEXT",
-            "AI_Summary": "TEXT", "Anomaly_Travel_Flag": "INTEGER DEFAULT 0",
-        }
-        cols_ddl = ",\n    ".join(
-            f"{c} {type_map.get(c, 'REAL DEFAULT 0.0')}"
-            for c in INSIGHTS_COLUMNS
-        )
-        with self._conn() as conn:
-            conn.execute(f"""
-                CREATE TABLE IF NOT EXISTS {table} (
-                    {cols_ddl},
-                    PRIMARY KEY (Date, BU_ID)
-                )
-            """)
-            conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_date ON {table} (Date)")
-            conn.commit()
-        return table
-
-    # ─── Write operations ─────────────────────────────────────────────────────
-
-    def upsert_raw(self, bu_name: str, records: List[Dict[str, Any]]):
-        """Upsert raw uploaded rows into {bu}_raw table."""
-        if not records:
-            return
+    def upsert_raw(self, bu_name: str, records: List[Dict]):
         prefix = self.register_bu(bu_name)
-        table  = self._ensure_raw_table(prefix)
-
-        cols  = [c for c in RAW_COLUMNS if c in records[0]]
-        ph    = ", ".join([f":{c}" for c in cols])
-        col_list = ", ".join(cols)
-        sql   = f"INSERT OR REPLACE INTO {table} ({col_list}) VALUES ({ph})"
-
+        table = f"{prefix}_raw"
+        cols_str = ", ".join([f'"{c}"' for c in RAW_COLUMNS])
+        ph = ", ".join(["?"] * len(RAW_COLUMNS))
         with self._conn() as conn:
-            conn.executemany(sql, records)
+            sql = f"INSERT OR REPLACE INTO \"{table}\" ({cols_str}) VALUES ({ph})"
+            conn.executemany(sql, [[r.get(c, 0) for c in RAW_COLUMNS] for r in records])
             conn.commit()
 
-    def upsert_insights(self, bu_name: str, records: List[Dict[str, Any]]):
-        """Upsert computed insight rows into {bu}_insights table (Verified only)."""
-        if not records:
-            return
-        
-        # Safety Filter: Only allow Verified status here
-        verified_only = [r for r in records if r.get('Processing_Status') == 'Verified']
-        if not verified_only:
-            return
-
-        prefix = self.get_prefix(bu_name) or _safe_table_name(bu_name)
-        table  = self._ensure_insights_table(prefix)
-        
-        # Cleanup: Remove any accidental "Projected" rows that might have leaked in before
-        with self._conn() as conn:
-            conn.execute(f"DELETE FROM {table} WHERE Processing_Status = 'Projected'")
-            conn.commit()
-
-        self._batch_upsert(table, verified_only)
+    def upsert_insights(self, bu_name: str, records: List[Dict]):
+        prefix = _safe_table_name(bu_name)
+        self._batch_upsert(f"{prefix}_insights", records)
         self.mark_analysed(bu_name)
 
-    def upsert_forecasts(self, bu_name: str, records: List[Dict[str, Any]]):
-        """Upsert projected AI forecasting rows into {bu}_forecasts table."""
-        if not records:
-            return
-        prefix = self.get_prefix(bu_name) or _safe_table_name(bu_name)
-        table  = self._ensure_forecasts_table(prefix)
-        self._batch_upsert(table, records)
+    def upsert_forecasts(self, bu_name: str, records: List[Dict]):
+        prefix = _safe_table_name(bu_name)
+        self._batch_upsert(f"{prefix}_forecasts", records)
 
-    def _batch_upsert(self, table: str, records: List[Dict[str, Any]]):
-        """Internal helper for bulk upserting dicts to a table."""
-        cols     = list(records[0].keys())
-        ph       = ", ".join([f":{c}" for c in cols])
-        col_list = ", ".join(cols)
-        sql      = f"INSERT OR REPLACE INTO {table} ({col_list}) VALUES ({ph})"
-
+    def _batch_upsert(self, table: str, records: List[Dict]):
+        if not records: return
+        cols_str = ", ".join([f'"{c}"' for c in INSIGHTS_COLUMNS])
+        ph = ", ".join(["?"] * len(INSIGHTS_COLUMNS))
         with self._conn() as conn:
-            conn.executemany(sql, records)
+            sql = f"INSERT OR REPLACE INTO \"{table}\" ({cols_str}) VALUES ({ph})"
+            data = []
+            for r in records:
+                row = []
+                for c in INSIGHTS_COLUMNS:
+                    val = r.get(c)
+                    if val is None:
+                        # Preserve NULL for nullable columns, default 0 for metrics
+                        row.append(None if c in TEXT_COLS or c in NULLABLE_NUMERIC_COLS else 0)
+                    else:
+                        row.append(val)
+                data.append(row)
+            conn.executemany(sql, data)
             conn.commit()
-
-    # ─── Read operations ──────────────────────────────────────────────────────
 
     def fetch_raw(self, bu_name: str) -> List[Dict]:
         """Fetch raw rows for a BU ordered chronologically."""
-        prefix = self.get_prefix(bu_name)
-        if not prefix:
-            return []
-        table = f"{prefix}_raw"
+        prefix = _safe_table_name(bu_name)
         with self._conn() as conn:
-            rows = conn.execute(
-                f"SELECT * FROM {table} ORDER BY Date ASC"
-            ).fetchall()
-        return [dict(r) for r in rows]
+            try:
+                rows = conn.execute(f"SELECT * FROM \"{prefix}_raw\" ORDER BY Date ASC").fetchall()
+                return [dict(r) for r in rows]
+            except:
+                return []
 
     def fetch_insights(self, bu_name: str) -> List[Dict]:
         """Fetch insight rows (Verified) for a BU, newest first."""
-        prefix = self.get_prefix(bu_name)
-        if not prefix:
-            return []
-        return self._fetch_ordered(f"{prefix}_insights")
+        prefix = _safe_table_name(bu_name)
+        with self._conn() as conn:
+            try:
+                rows = conn.execute(f"SELECT * FROM \"{prefix}_insights\" ORDER BY Date DESC").fetchall()
+                return [dict(r) for r in rows]
+            except:
+                return []
 
     def fetch_forecasts(self, bu_name: str) -> List[Dict]:
         """Fetch forecast rows (Projected) for a BU, newest first."""
-        prefix = self.get_prefix(bu_name)
-        if not prefix:
-            return []
-        return self._fetch_ordered(f"{prefix}_forecasts")
-
-    def _fetch_ordered(self, table: str) -> List[Dict]:
-        """Internal helper for ordered selection."""
+        prefix = _safe_table_name(bu_name)
         with self._conn() as conn:
-            # Check table exists first
-            exists = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name=?", (table,)
-            ).fetchone()
-            if not exists:
+            try:
+                rows = conn.execute(f"SELECT * FROM \"{prefix}_forecasts\" ORDER BY Date DESC").fetchall()
+                return [dict(r) for r in rows]
+            except:
                 return []
-            rows = conn.execute(
-                f"SELECT * FROM {table} ORDER BY Date DESC"
-            ).fetchall()
-        return [dict(r) for r in rows]
+
+    def mark_analysed(self, bu_name: str, accuracy=0.0, meta=None):
+        with self._conn() as conn:
+            conn.execute("""
+                UPDATE _bu_registry SET last_analyse = CURRENT_TIMESTAMP, 
+                last_accuracy = ?, performance_metadata = ? WHERE bu_name = ?
+            """, (accuracy, json.dumps(meta or {}), bu_name))
+            conn.commit()
+
+    def list_bus(self) -> List[str]:
+        with self._conn() as conn:
+            rows = conn.execute("SELECT bu_name FROM _bu_registry ORDER BY bu_name").fetchall()
+            return [r[0] for r in rows]
