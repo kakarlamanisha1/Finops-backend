@@ -1,0 +1,36 @@
+2026-04-15 17:57:55,455 - IntelligenceEngine - INFO - Starting analysis for BU: Services
+2026-04-15 17:58:00,174 - IntelligenceEngine - CRITICAL - UNRECOVERABLE ANALYSE ERROR for Services: name 'json' is not defined
+Traceback (most recent call last):
+  File "C:\Users\Admin\Documents\GitHub\fb-finops-backend\app\core\intelligence_engine.py", line 65, in process_insights
+    _db.mark_analysed(self.bu_name, accuracy=avg_acc, meta=meta)
+  File "C:\Users\Admin\Documents\GitHub\fb-finops-backend\app\database\db_manager.py", line 148, in mark_analysed
+    """, (accuracy, json.dumps(meta or {}), bu_name))
+NameError: name 'json' is not defined
+2026-04-15 17:58:32,026 - IntelligenceEngine - INFO - Starting analysis for BU: Retail
+2026-04-15 17:58:36,490 - IntelligenceEngine - CRITICAL - UNRECOVERABLE ANALYSE ERROR for Retail: no such column: last_accuracy
+Traceback (most recent call last):
+  File "C:\Users\Admin\Documents\GitHub\fb-finops-backend\app\core\intelligence_engine.py", line 65, in process_insights
+    _db.mark_analysed(self.bu_name, accuracy=avg_acc, meta=meta)
+  File "C:\Users\Admin\Documents\GitHub\fb-finops-backend\app\database\db_manager.py", line 143, in mark_analysed
+    conn.execute("""
+sqlite3.OperationalError: no such column: last_accuracy
+2026-04-15 17:59:13,743 - IntelligenceEngine - INFO - Starting analysis for BU: Manufacturing
+2026-04-15 17:59:18,361 - IntelligenceEngine - INFO - Successfully completed analysis for Manufacturing in 4.60s
+2026-04-15 17:59:18,383 - IntelligenceEngine - INFO - Starting analysis for BU: E-Commerce
+2026-04-15 17:59:24,511 - IntelligenceEngine - INFO - Successfully completed analysis for E-Commerce in 6.11s
+2026-04-15 17:59:24,536 - IntelligenceEngine - INFO - Starting analysis for BU: Wholesale
+2026-04-15 17:59:29,715 - IntelligenceEngine - INFO - Successfully completed analysis for Wholesale in 5.13s
+2026-04-15 17:59:29,746 - IntelligenceEngine - INFO - Starting analysis for BU: Retail
+2026-04-15 17:59:35,397 - IntelligenceEngine - INFO - Successfully completed analysis for Retail in 5.63s
+2026-04-15 17:59:35,425 - IntelligenceEngine - INFO - Starting analysis for BU: Services
+2026-04-15 17:59:40,845 - IntelligenceEngine - INFO - Successfully completed analysis for Services in 5.40s
+2026-04-15 18:47:47,652 - IntelligenceEngine - INFO - [*] Auditing and Analysing BU: E-Commerce
+2026-04-15 18:47:49,890 - IntelligenceEngine - INFO - Audit Complete: E-Commerce in 2.22s | Acc: 95.0%
+2026-04-15 18:47:49,919 - IntelligenceEngine - INFO - [*] Auditing and Analysing BU: Retail
+2026-04-15 18:47:52,257 - IntelligenceEngine - INFO - Audit Complete: Retail in 2.32s | Acc: 95.0%
+2026-04-15 18:47:52,284 - IntelligenceEngine - INFO - [*] Auditing and Analysing BU: Manufacturing
+2026-04-15 18:47:54,845 - IntelligenceEngine - INFO - Audit Complete: Manufacturing in 2.55s | Acc: 95.0%
+2026-04-15 18:47:54,867 - IntelligenceEngine - INFO - [*] Auditing and Analysing BU: Wholesale
+2026-04-15 18:47:57,425 - IntelligenceEngine - INFO - Audit Complete: Wholesale in 2.54s | Acc: 95.0%
+2026-04-15 18:47:57,449 - IntelligenceEngine - INFO - [*] Auditing and Analysing BU: Services
+2026-04-15 18:48:00,363 - IntelligenceEngine - INFO - Audit Complete: Services in 2.90s | Acc: 95.0%

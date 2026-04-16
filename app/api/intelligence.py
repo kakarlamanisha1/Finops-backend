@@ -115,8 +115,10 @@ async def simulate_scenario(
         new_profit  = new_rev    - new_costs
         profit_impact = new_profit - base_profit
 
-        # Cash impact: approximate as 90% of profit delta (accounts for working capital)
-        cash_impact = profit_impact * 0.9
+        # Cash impact ≈ 90% of profit delta (10% retained for working capital movements)
+        # Formula: ΔCash ≈ ΔProfit × (1 − WC_retention_ratio)
+        WC_RETENTION = 0.10
+        cash_impact = profit_impact * (1 - WC_RETENTION)
 
         return {
             "bu": bu_name,
@@ -124,6 +126,7 @@ async def simulate_scenario(
                 "revenue":  round(base_rev),
                 "costs":    round(base_costs),
                 "profit":   round(base_profit),
+                "period":   str(latest.get("Date", "N/A")),
             },
             "scenario": {
                 "cost_change_pct":    cost_change_pct,
@@ -137,6 +140,16 @@ async def simulate_scenario(
                 "cash_impact":   round(cash_impact),
                 "profit_impact_label": f"-${abs(profit_impact/1000):.0f}k" if profit_impact < 0 else f"+${profit_impact/1000:.0f}k",
                 "cash_impact_label":   f"-${abs(cash_impact/1000):.0f}k"   if cash_impact   < 0 else f"+${cash_impact/1000:.0f}k",
+            },
+            "formula": {
+                "steps": "Profit = Revenue − (COGS + OpEx + T&E)",
+                "cash_approximation": f"ΔCash ≈ ΔProfit × {(1 - WC_RETENTION):.0%} (remaining {WC_RETENTION:.0%} absorbed by WC)",
+                "baseline_components": {
+                    "cogs":        round(base_cogs),
+                    "opex":        round(base_opex),
+                    "travel":      round(base_travel),
+                    "total_costs": round(base_costs),
+                },
             },
         }
     except HTTPException:
@@ -211,13 +224,17 @@ async def get_anomalies(bu_name: str):
                 fc = float(r.get("Forecast_Revenue", 0) or 1)
                 miss_pct = abs(var_amt) / fc * 100
                 if miss_pct > 10:
+                    # Include both % and absolute $ with the forecast base so CFO can verify
                     anomalies.append({
                         "type": "Revenue Missed Forecast",
                         "severity": "Medium",
                         "bu": bu_id,
                         "date": date,
-                        "detail": f"Revenue in {bu_id} missed forecast by {miss_pct:.1f}% (${abs(var_amt)/1000:.0f}k shortfall) on {date}.",
-                    })
+                        "detail": (
+                            f"Revenue in {bu_id} missed forecast by {miss_pct:.1f}% "
+                            f"(${abs(var_amt)/1000:.0f}k shortfall on ${fc/1000:.0f}k base) on {date}."
+                        ),
+                })
 
         # Deduplicate by type+bu (keep most recent)
         seen = set()
