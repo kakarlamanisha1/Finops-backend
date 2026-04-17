@@ -75,13 +75,10 @@ class FinancialPipeline:
 
     # ─── Upload ───────────────────────────────────────────────────────────────
 
-    def run(self, file_path: str) -> int:
+    def run(self, file_path: str) -> dict:
         """
         Ingest a CSV/Excel file into finops.db.
-        - Detects BU_Name from the file.
-        - If {bu_name}_raw table exists → upserts (update or insert).
-        - If new BU → creates {bu_name}_raw table automatically.
-        Returns the count of stored rows.
+        Returns a dict: {"total": int, "bus": list[str]}
         """
         if not os.path.exists(file_path):
             raise FileNotFoundError(file_path)
@@ -90,20 +87,22 @@ class FinancialPipeline:
         df = self.refine_data(df)
 
         if 'BU_Name' not in df.columns:
-            return 0
+            return {"total": 0, "bus": []}
 
         total = 0
+        updated_bus = []
         for bu_name, group_df in df.groupby('BU_Name'):
             bu_name = str(bu_name).strip()
             if not bu_name or bu_name.lower() == 'nan':
                 continue
 
             records = group_df.to_dict(orient='records')
-            print(f" [Upload] BU='{bu_name}' → {len(records)} rows (upsert into {bu_name.lower().replace(' ', '_')}_raw)")
+            print(f" [Upload] BU='{bu_name}' → {len(records)} rows (upserting...)")
             db.upsert_raw(bu_name, records)
             total += len(records)
+            updated_bus.append(bu_name)
 
-        return total
+        return {"total": total, "bus": list(set(updated_bus))}
 
     # ─── Analyse ─────────────────────────────────────────────────────────────
 

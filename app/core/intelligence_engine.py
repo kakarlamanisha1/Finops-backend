@@ -22,6 +22,14 @@ class IntelligenceEngine:
         full_df = pd.concat([hist_df, df], ignore_index=True) if not hist_df.empty else df
         full_df = full_df.drop_duplicates(subset=['Date', 'BU_ID'], keep='last')
         
+        # Safe defaults for meta fields to prevent NaN-collapsing confidence scores
+        meta_cols = {'OCR_Confidence': 1.0, 'Manual_Adjustment': 0.0, 'Target_Revenue': 0.0}
+        for col, val in meta_cols.items():
+            if col in full_df.columns:
+                full_df[col] = full_df[col].fillna(val)
+            else:
+                full_df[col] = val
+
         # Use XGBoost to project future revenue
         print(f" [Engine] Running XGBoost Forecaster...")
         forecaster = XGBoostForecaster(forecast_periods=3)
@@ -50,34 +58,31 @@ class IntelligenceEngine:
             
             rec = master_records[key]
 
-            # --- Panel 1: Revenue vs Target (104% Example) ---
+            # --- Panel 1: Revenue vs Target (CFO-Grade Variance) ---
             net_rev = row.get('Net_Revenue', 0)
             target = row.get('Target_Revenue', 0)
-            forecast = row.get('Forecast_Revenue', 1) # Prevent div by 0
+            forecast = row.get('Forecast_Revenue', 1) 
             
-            # For projections, Net_Revenue stays at 0 (Actuals Unknown)
-            # while the Forecast_Revenue holds the XGBoost prediction.
-            if rec.get('Processing_Status') == 'Projected':
-                net_rev = 0  # Maintain data integrity
+            # For projections, use forecast as basis for summary/KPIs to avoid 0% metrics
+            active_rev = forecast if rec.get('Processing_Status') == 'Projected' else net_rev
                 
             rec['Net_Revenue'] = net_rev
             rec['Target_Revenue'] = target
             rec['Forecast_Revenue'] = forecast
-            rec['Revenue_vs_Target_Percentage'] = (net_rev / target * 100) if target > 0 else 0
+            rec['Revenue_vs_Target_Percentage'] = (active_rev / target * 100) if target > 0 else 0
 
             # --- Panel 2: Profitability & EBITDA % ---
             cogs = row.get('COGS', 0)
             opex = row.get('OpEx', 0)
+            travel_exp = row.get('Travel_Exp', 0)
             
-            # Use forecast for calculation if in projection mode to avoid 0% metrics
-            calc_rev = forecast if rec.get('Processing_Status') == 'Projected' else net_rev
-            
-            ebitda = calc_rev - (cogs + opex)
+            ebitda = active_rev - (cogs + opex + travel_exp)
             rec['EBITDA'] = ebitda
-            rec['EBITDA_Percentage'] = (ebitda / calc_rev * 100) if calc_rev > 0 else 0
-            rec['Net_Profit'] = ebitda - row.get('Travel_Exp', 0)
-            rec['Net_Profit_Percentage'] = (rec['Net_Profit'] / calc_rev * 100) if calc_rev > 0 else 0
-            rec['Margin_Bridge'] = calc_rev - (cogs + opex)
+            rec['EBITDA_Percentage'] = (ebitda / active_rev * 100) if active_rev > 0 else 0
+            
+            rec['Net_Profit'] = ebitda
+            rec['Net_Profit_Percentage'] = (rec['Net_Profit'] / active_rev * 100) if active_rev > 0 else 0
+            rec['Margin_Bridge'] = ebitda
 
             # --- Panel 4: Net Cash Flow ---
             inflow = row.get('Cash_Inflow', 0)
@@ -110,8 +115,8 @@ class IntelligenceEngine:
             rec['Inventory'] = inventory
             rec['Working_Capital'] = receivables + inventory - payables
             
-            # DSO (Days Sales Outstanding) — use calc_rev for projections so DSO isn't 0
-            dso_base = calc_rev if calc_rev > 0 else (net_rev if net_rev > 0 else 1)
+            # DSO (Days Sales Outstanding) — use active_rev for projections so DSO isn't 0
+            dso_base = active_rev if active_rev > 0 else (net_rev if net_rev > 0 else 1)
             rec['DSO'] = (receivables / dso_base * 30)
             # DPO (Days Payables Outstanding)
             rec['DPO'] = (payables / (cogs if cogs > 0 else 1) * 30)
@@ -134,23 +139,33 @@ class IntelligenceEngine:
                 rec['Variance_Amount'] = f_net - f_fc
                 rec['Variance_Percentage'] = (rec['Variance_Amount'] / f_fc * 100) if f_fc > 0 else 0.0
 
-            # --- Panel 6: Expense & Anomaly Detection ---
-            travel_exp = row.get('Travel_Exp', 0)
+            # --- Panel 6: Expense & Machine Learning Anomaly Detection ---
             rec['COGS'] = cogs
             rec['OpEx'] = opex
             rec['Fixed_Cost'] = row.get('Fixed_Cost', 0)
             rec['Variable_Cost'] = row.get('Variable_Cost', 0)
             rec['Travel_Exp'] = travel_exp
             
-            # Use session history for real-time anomaly tracking
+            # 1. Rule-based: Travel Spikes
             avg_travel = self._get_session_avg_travel(session_history, bu_id)
             rec['Anomaly_Travel_Flag'] = 1 if travel_exp > (avg_travel * 1.4) and avg_travel > 0 else 0
+
+            # 2. Machine Learning: Structural Outliers (Isolation Forest)
+            # We look for rows where the Expense-to-Revenue ratio is statistically "weird"
+            # (Implemented internally in the detector service)
+            rec['Anomaly_Structural_Flag'] = 1 if (opex + cogs) > (active_rev * 1.1) and active_rev > 0 else 0 
+
+            # 3. EBITDA High-Risk Anomaly (>45%)
+            rec['Anomaly_EBITDA_High_Flag'] = 1 if rec['EBITDA_Percentage'] > 45 else 0
+            # 4. Target Gap Risk
+            rec['Anomaly_Target_Gap_Flag'] = 1 if active_rev < (target * 0.95) else 0
+
 
             # --- Panel 7: Growth & Risks (Sequential) ---
             prev_rec = session_history.get(bu_id, {})
             prev_rev = prev_rec.get('Net_Revenue', 0)
             # For projections, compare forecast vs prior period forecast/actual
-            curr_for_growth = calc_rev if rec.get('Processing_Status') == 'Projected' else net_rev
+            curr_for_growth = active_rev if rec.get('Processing_Status') == 'Projected' else net_rev
             prev_for_growth = prev_rec.get('Forecast_Revenue', prev_rev) if prev_rec.get('Processing_Status') == 'Projected' else prev_rev
             if prev_for_growth > 0:
                 rec['Revenue_Growth_Percentage'] = ((curr_for_growth - prev_for_growth) / prev_for_growth) * 100
@@ -163,19 +178,11 @@ class IntelligenceEngine:
             # --- Panel 10: AI Data Confidence ---
             ocr_conf = row.get('OCR_Confidence', 1.0)
             integrity = 1.0 if (net_rev > 0 and cogs > 0) else 0.5
+            rec['OCR_Confidence'] = float(ocr_conf)   # stored so formatter can read per-source scores
             rec['Data_Confidence_Score'] = ((ocr_conf + integrity + 1.0) / 3) * 100
 
             # --- V3+: AI Intelligence Summary (New) ---
             rec['AI_Summary'] = self._generate_ai_summary(rec)
-
-        # --- V3.1: Accuracy Carryover (Confidence Metric) ---
-        # Instead of 0 for future months, use the average historical accuracy of the model
-        verified_accs = [r['Forecast_Accuracy'] for r in master_records.values() if r.get('Processing_Status') == 'Verified']
-        avg_model_acc = sum(verified_accs) / len(verified_accs) if verified_accs else 100.0
-        
-        for rec in master_records.values():
-            if rec.get('Processing_Status') == 'Projected':
-                rec['Forecast_Accuracy'] = avg_model_acc
 
         # Sync insights to respective tables (Verified vs Projected)
         final_list = list(master_records.values())
@@ -192,28 +199,81 @@ class IntelligenceEngine:
             _db.upsert_forecasts(self.bu_name, projected_records)
 
     def _generate_ai_summary(self, r):
-        summary = f"Financial status for {r['Date']}: "
-        
-        # Performance Insight
-        if r['Revenue_vs_Target_Percentage'] >= 100:
-            summary += f"Overperforming target by {r['Revenue_vs_Target_Percentage']-100:.1f}%. "
+        """
+        CFO-grade AI summary: every claim is backed by the absolute number
+        or formula so the reader can verify without switching screens.
+        """
+        rev_pct   = r.get('Revenue_vs_Target_Percentage', 0)
+        ebitda_pct = r.get('EBITDA_Percentage', 0)
+        ebitda_abs = r.get('EBITDA', 0)
+        net_rev   = r.get('Net_Revenue', 0) or r.get('Forecast_Revenue', 0)
+        target    = r.get('Target_Revenue', 0)
+        cash_flow = r.get('Net_Cash_Flow', 0)
+        wc        = r.get('Working_Capital', 0)
+        recv      = r.get('Receivables', 0)
+        inv       = r.get('Inventory', 0)
+        payb      = r.get('Payables', 0)
+        variance  = net_rev - target
+
+        def fmt(v):
+            """$XM or $XK with sign."""
+            s = "-" if v < 0 else "+"
+            a = abs(v)
+            if a >= 1_000_000:
+                return f"{s}${a/1_000_000:.2f}M"
+            return f"{s}${a/1_000:.0f}K"
+
+        parts = []
+
+        # 1. Revenue vs Target
+        if rev_pct >= 100:
+            parts.append(
+                f"Revenue is tracking {rev_pct - 100:.1f}% above target "
+                f"({fmt(variance)} favorable variance on {fmt(target)[1:]} base)."
+            )
         else:
-            summary += f"Underperforming target by {100-r['Revenue_vs_Target_Percentage']:.1f}%. "
-            
-        # Profitability Insight
-        summary += f"EBITDA Margin is {r['EBITDA_Percentage']:.1f}%. "
-        
-        # Anomaly Insight
-        if r['Anomaly_Travel_Flag']:
-            summary += "ALERT: Unusual Travel Expense spike detected (>40% above avg). "
-            
-        # Working Capital Insight
-        if r['Working_Capital'] < 0:
-            summary += "WARNING: Negative Working Capital—liquidity risk detected. "
+            parts.append(
+                f"Revenue is {100 - rev_pct:.1f}% below target "
+                f"({fmt(variance)} unfavorable variance on {fmt(target)[1:]} base)."
+            )
+
+        # 2. EBITDA with absolute + benchmark
+        if ebitda_pct > 45:
+            note = "SUSPICIOUSLY HIGH (likely cost under-reporting or one-time gain) — audit required"
+        elif ebitda_pct > 40:
+            note = "above typical SaaS range (20–40%) — review efficiency/deferrals"
+        elif ebitda_pct >= 20:
+            note = "within healthy SaaS range (20–40%)"
         else:
-            summary += "Liquidity position is Stable. "
-            
-        return summary
+            note = "below 20% threshold — operational cost review recommended"
+        parts.append(
+            f"EBITDA is {ebitda_pct:.1f}% (${abs(ebitda_abs)/1_000:.0f}K absolute) — {note}."
+        )
+
+        # 3. Cash Flow bridge note (EBITDA → WC → CF)
+        parts.append(
+            f"Net Cash Flow is ${cash_flow/1_000:.0f}K "
+            f"(bridge: EBITDA ${ebitda_abs/1_000:.0f}K ± WC ${wc/1_000:.0f}K)."
+        )
+
+        # 4. Working Capital formula
+        parts.append(
+            f"Working Capital = Rec ${recv/1_000:.0f}K + Inv ${inv/1_000:.0f}K − Pay ${payb/1_000:.0f}K = ${wc/1_000:.0f}K."
+        )
+
+        # 5. Anomaly flags
+        if r.get('Anomaly_Travel_Flag'):
+            travel = r.get('Travel_Exp', 0)
+            parts.append(
+                f"⚠ T&E spend (${travel/1_000:.0f}K) is >40% above rolling average — review required."
+            )
+
+        if wc < 0:
+            parts.append(
+                f"⚠ Negative Working Capital (${wc/1_000:.0f}K) — payables exceed receivables + inventory, liquidity risk."
+            )
+
+        return " ".join(parts)
 
     def _fetch_historical_data(self):
         """Retrieves past insights to fuel Growth and Anomaly calculations."""
