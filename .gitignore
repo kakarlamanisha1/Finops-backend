@@ -1,0 +1,29 @@
+# Environments
+.env
+.venv/
+env/
+venv/
+ENV/
+.mail/*
+
+# Databases
+*.db
+*.sqlite3
+
+# Python noise
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Data Ingestion (Private)
+data/attachments/*
+!data/attachments/.gitkeep
+data/processed_data/*
+!data/processed_data/.gitkeep
+data/temp_images/*
+!data/temp_images/.gitkeep
+
+# OS noise
+.DS_Store
+Thumbs.db

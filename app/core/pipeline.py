@@ -2,42 +2,60 @@ import pandas as pd
 import os
 from app.database.db_manager import DatabaseManager
 from app.core.intelligence_engine import IntelligenceEngine
+from app.core.doc_processor import DocProcessor
 
 db = DatabaseManager()   # single shared instance, single DB
 
 
 class FinancialPipeline:
     def __init__(self):
-        self.column_mapping = {
-            'Date': 'Date',
-            'BU_ID': 'BU_ID',
-            'BU_Name': 'BU_Name',
-            'Net_Revenue': 'Net_Revenue',
-            'Target_Revenue': 'Target_Revenue',
-            'Forecast_Revenue': 'Forecast_Revenue',
-            'COGS': 'COGS',
-            'OpEx': 'OpEx',
-            'Fixed_Cost': 'Fixed_Cost',
-            'Variable_Cost': 'Variable_Cost',
-            'Cash_Inflow': 'Cash_Inflow',
-            'Cash_Outflow': 'Cash_Outflow',
-            'Receivables': 'Receivables',
-            'Payables': 'Payables',
-            'Inventory': 'Inventory',
-            'Credit_Sales': 'Credit_Sales',
-            'Credit_Purchases': 'Credit_Purchases',
-            'Travel_Exp': 'Travel_Exp',
+        self.processor = DocProcessor()
+        # Adaptive ETL Rules: Maps common variations to our golden schema
+        self.adaptive_schema = {
+            'Date': ['date', 'invoice date', 'period', 'month', 'transaction date', 'billing date'],
+            'BU_Name': ['bu', 'business unit', 'department', 'dept', 'branch', 'store', 'entity'],
+            'BU_ID': ['bu id', 'dept id', 'store code', 'branch code'],
+            'Net_Revenue': ['revenue', 'total sales', 'invoice amount', 'gross income', 'total payable', 'net sales', 'amount', 'total'],
+            'Target_Revenue': ['target', 'budget', 'planned revenue', 'expected sales', 'forecast'],
+            'COGS': ['cogs', 'cost of goods', 'materials', 'direct cost'],
+            'OpEx': ['opex', 'operating expense', 'expenses', 'amount payable', 'billed', 'costs', 'administrative'],
+            'Travel_Exp': ['travel', 't&e', 'entertainment', 'flights', 'hotels'],
+            'Receivables': ['receivables', 'ar', 'accounts receivable', 'unpaid', 'due'],
+            'Payables': ['payables', 'ap', 'accounts payable', 'owed'],
+            'Inventory': ['inventory', 'stock', 'goods'],
+            'Cash_Inflow': ['inflow', 'received', 'cash in', 'payments collected'],
+            'Cash_Outflow': ['outflow', 'paid', 'cash out', 'disbursements']
         }
 
-    # ─── Data Cleaning ────────────────────────────────────────────────────────
+    # ─── Adaptive ETL Cleaning ────────────────────────────────────────────────
+    
+    def _map_columns(self, raw_columns: list) -> dict:
+        """Adapts incoming arbitrary column names to the target schema."""
+        mapping = {}
+        for raw_col in raw_columns:
+            clean_col = str(raw_col).lower().strip().replace('_', ' ')
+            matched = False
+            for target, synonyms in self.adaptive_schema.items():
+                if any(syn in clean_col for syn in synonyms):
+                    mapping[raw_col] = target
+                    matched = True
+                    break
+            # If no match but it already perfectly matches our schema by name
+            if not matched and raw_col in self.adaptive_schema.keys():
+                mapping[raw_col] = raw_col
+        return mapping
 
     def refine_data(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Self-healing cleaner for the 18-column schema."""
-        df = df.rename(columns=self.column_mapping)
+        """Self-healing, adaptive cleaner for unstandardized data."""
+        
+        # 1. Schema Mapping
+        col_map = self._map_columns(df.columns)
+        df = df.rename(columns=col_map)
+        df = df.loc[:, ~df.columns.duplicated()]
 
         # Ensure all required columns exist with safe defaults
         required = {
-            'Date': '2000-01-01', 'BU_ID': 'N/A', 'BU_Name': 'Unknown',
+            'Date': '2000-01-01', 'BU_ID': 'N/A', 'BU_Name': 'Global_Ingestion',
             'Net_Revenue': 0.0, 'Target_Revenue': 0.0, 'Forecast_Revenue': 0.0,
             'COGS': 0.0, 'OpEx': 0.0, 'Fixed_Cost': 0.0, 'Variable_Cost': 0.0,
             'Cash_Inflow': 0.0, 'Cash_Outflow': 0.0, 'Receivables': 0.0,
@@ -48,16 +66,16 @@ class FinancialPipeline:
             if col not in df.columns:
                 df[col] = default
 
-        # Clean string columns
+        # 2. Context & String Cleaning
         for col in ['BU_ID', 'BU_Name']:
-            df[col] = df[col].astype(str).str.strip().replace('nan', 'Unknown')
+            df[col] = df[col].astype(str).str.strip().replace(['nan', 'None', ''], 'Global_Ingestion')
 
-        # Standardise dates
+        # 3. Temporal Normalization (Handle weird Date formats)
         df['Date'] = pd.to_datetime(df['Date'], errors='coerce') \
                        .dt.strftime('%Y-%m-%d') \
                        .fillna('2000-01-01')
 
-        # Strip currency symbols and convert to float
+        # 4. Financial Value Extraction (Strip currencies, commas, trailing text)
         numeric_cols = [
             'Net_Revenue', 'Target_Revenue', 'Forecast_Revenue',
             'COGS', 'OpEx', 'Fixed_Cost', 'Variable_Cost',
@@ -65,25 +83,30 @@ class FinancialPipeline:
             'Inventory', 'Credit_Sales', 'Credit_Purchases', 'Travel_Exp',
         ]
         for col in numeric_cols:
-            df[col] = pd.to_numeric(
-                df[col].astype(str).str.replace(r'[$,SAR\s]', '', regex=True),
-                errors='coerce'
-            ).fillna(0.0)
+            # Extract only digits and decimal points, ignoring currencies and characters
+            extracted = df[col].astype(str).str.extract(r'([-+]?[0-9,]+(?:\.[0-9]+)?)')[0]
+            extracted = extracted.str.replace(',', '')
+            df[col] = pd.to_numeric(extracted, errors='coerce').fillna(0.0)
 
-        # De-duplicate: keep latest row per (Date, BU_ID)
+        # De-duplicate by keeping the latest loaded record per Date + BU
         return df.drop_duplicates(subset=['Date', 'BU_ID'], keep='last')
 
     # ─── Upload ───────────────────────────────────────────────────────────────
 
     def run(self, file_path: str) -> dict:
         """
-        Ingest a CSV/Excel file into finops.db.
+        Ingest any supported file (CSV/Excel/PDF/Word) into finops.db.
         Returns a dict: {"total": int, "bus": list[str]}
         """
         if not os.path.exists(file_path):
             raise FileNotFoundError(file_path)
 
-        df = pd.read_excel(file_path) if file_path.endswith(('.xlsx', '.xls')) else pd.read_csv(file_path)
+        # Use Multimodal DocProcessor instead of raw pandas read
+        raw_data = self.processor.process(file_path)
+        if not raw_data:
+            return {"total": 0, "bus": []}
+
+        df = pd.DataFrame(raw_data)
         df = self.refine_data(df)
 
         if 'BU_Name' not in df.columns:

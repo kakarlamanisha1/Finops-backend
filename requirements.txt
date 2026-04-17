@@ -9,3 +9,9 @@ statsmodels
 apscheduler
 python-dotenv
 xgboost
+paddleocr
+paddlepaddle
+pdfplumber
+python-docx
+pymupdf
+google-generativeai
