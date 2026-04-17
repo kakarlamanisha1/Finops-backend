@@ -1,0 +1,1 @@
+https://graph.microsoft.com/v1.0/users/assist@forgebyte.ai/mailFolders('inbox')/messages/delta?$deltatoken=LztZwWjo5IivWBhyxw5rAJ3jFkOG4Omoq1maISC0r1JeQy6eo6G023nCaEuXK6pcF9vRuRaBRqIAq4jHzgG5beLiqNmMOjWChDpYyNfPhgw.KJWi374I7ahr7tlxrcoaAiiZMdaZFT4RrDpkizsjeNE

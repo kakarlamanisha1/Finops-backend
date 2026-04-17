@@ -15,3 +15,7 @@ pdfplumber
 python-docx
 pymupdf
 google-generativeai
+azure-identity
+msgraph-core 
+requests 
+python-dotenv
