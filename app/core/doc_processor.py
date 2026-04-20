@@ -7,7 +7,20 @@ from PIL import Image
 from paddleocr import PaddleOCR
 import json
 import logging
+import warnings
 from typing import List, Dict
+
+# --- SILENCE THE NOISE ---
+# Mute Paddle, Google, and Python warnings
+os.environ['GLOG_minloglevel'] = '3'
+os.environ['PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK'] = 'True'
+os.environ['GRPC_VERBOSITY'] = 'ERROR'
+warnings.filterwarnings("ignore")
+
+logging.getLogger("ppocr").setLevel(logging.ERROR)
+logging.getLogger("paddlex").setLevel(logging.ERROR)
+logging.getLogger("paddle").setLevel(logging.ERROR)
+
 from app.core.vision_engine import VisionEngine
 from app.core.image_analyzer import ImageAnalyzer
 
@@ -21,8 +34,16 @@ class DocProcessor:
     from multiple file formats (PDF, Excel, Word, CSV, Images).
     Now upgraded with Vision AI for Charts and Graphs.
     """
+    _instance = None
+
+    def __new__(cls, *args, **kwargs):
+        if not cls._instance:
+            cls._instance = super(DocProcessor, cls).__new__(cls)
+            cls._instance._initialized = False
+        return cls._instance
     
     def __init__(self):
+        if self._initialized: return
         self.supported_extensions = {
             '.xlsx': self._process_excel,
             '.xls': self._process_excel,

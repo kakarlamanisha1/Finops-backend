@@ -23,7 +23,7 @@ class VisionEngine:
         else:
             genai.configure(api_key=self.api_key)
             # STRICT MODE: Only use Gemini 2.5/2.0 Flash Series
-            self.model_name = "models/gemini-2.0-flash" 
+            self.model_name = "models/gemini-2.5-flash" 
             try:
                 logger.info(f" [Vision AI] Establishing Strict Connection: {self.model_name}")
                 self.model = genai.GenerativeModel(self.model_name)

@@ -77,7 +77,6 @@ async def get_raw_dashboard(bu_name: str):
         return {
             "bu": bu_name,
             "total_records": len(all_records),
-            "intelligence_matrix": all_records,
         }
     except Exception as e:
         raise HTTPException(status_code=404, detail=f"No insights for '{bu_name}'.")

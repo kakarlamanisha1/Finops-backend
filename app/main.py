@@ -2,7 +2,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.api.ingestion import router as ingestion_router
 from app.api.intelligence import router as intelligence_router
-from app.core.email_monitor import start_email_monitor, scheduler
+from app.core.graph_monitor import start_graph_monitor, scheduler
 
 app = FastAPI(title="Zamil Financial Intelligence API")
 
@@ -18,8 +18,8 @@ app.add_middleware(
 # Startup Events
 @app.on_event("startup")
 async def startup_event():
-    # Initialise the background email monitor
-    start_email_monitor()
+    # Initialise the background Microsoft Graph monitor
+    start_graph_monitor()
 
 @app.on_event("shutdown")
 def shutdown_event():
