@@ -23,6 +23,7 @@ data/processed_data/*
 !data/processed_data/.gitkeep
 data/temp_images/*
 !data/temp_images/.gitkeep
+data/uploads/*
 
 # OS noise
 .DS_Store

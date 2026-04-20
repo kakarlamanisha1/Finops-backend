@@ -1,50 +1,54 @@
-from apscheduler.schedulers.background import BackgroundScheduler
-from app.core.pipeline import FinancialPipeline
-import os
-from datetime import datetime
 import time
+import logging
+from app.core.graph_monitor import GraphEmailMonitor
 
-class FinancialScheduler:
-    def __init__(self):
-        self.scheduler = BackgroundScheduler()
-        self.pipeline = FinancialPipeline()
+logger = logging.getLogger(__name__)
+
+
+class EmailIngestionScheduler:
+    def __init__(self, interval_seconds=300):  # 5 minutes
+        self.interval = interval_seconds
+        self.monitor = GraphEmailMonitor()
+
+    def run_once(self):
+        """
+        Run one ingestion cycle
+        """
+        try:
+            logger.info("🚀 Running email ingestion cycle...")
+
+            messages = self.monitor.get_delta_messages()
+            logger.info(f"Fetched {len(messages)} messages")
+
+            if not messages:
+                logger.info("No new messages found")
+                return
+
+            filtered = self.monitor.filter_messages(messages)
+            logger.info(f"Filtered {len(filtered)} messages")
+
+            if not filtered:
+                logger.info("No messages with attachments")
+                return
+
+            files = self.monitor.download_attachments(filtered)
+
+            if files:
+                logger.info(f"Downloaded {len(files)} files")
+                for f in files:
+                    logger.info(f"📄 {f}")
+            else:
+                logger.info("No valid file attachments found")
+
+        except Exception as e:
+            logger.error(f"Scheduler error: {str(e)}", exc_info=True)
 
     def start(self):
-        """Starts the nightly job scheduler."""
-        print(" [Scheduler] Starting Nightly Intelligence Pipeline...")
-        # Run every night at midnight
-        self.scheduler.add_job(self.run_nightly_pipeline, 'cron', hour=0, minute=0)
-        # Initial run on startup (optional for testing)
-        self.scheduler.add_job(self.run_nightly_pipeline, 'date', run_date=datetime.now())
-        self.scheduler.start()
+        """
+        Start continuous scheduler
+        """
+        logger.info(f"🕒 Starting scheduler (interval: {self.interval} seconds)")
 
-    def stop(self):
-        self.scheduler.shutdown()
-
-    def run_nightly_pipeline(self):
-        """Processes all business units through the AI Engine dynamically."""
-        print(f" [Scheduler] Executing automated bulk analytics at {datetime.now()}")
-        bu_files = self.pipeline.list_available_bus()
-        
-        if not bu_files:
-            print(" [Scheduler] No Business Units found in database.")
-            return
-
-        for bu_name in bu_files:
-            try:
-                print(f" [Scheduler] Triggering automated analysis for: {bu_name}")
-                self.pipeline.analyse_business(bu_name)
-                print(f" [OK] {bu_name}: Synced intelligence features successfully.")
-            except Exception as e:
-                print(f" [ERROR] Failed to process {bu_name}: {e}")
-
-finance_scheduler = FinancialScheduler()
-
-if __name__ == "__main__":
-    finance_scheduler.start()
-    try:
-        # Keep the main thread alive dynamically for the chron jobs
         while True:
-            time.sleep(2)
-    except (KeyboardInterrupt, SystemExit):
-        finance_scheduler.stop()
+            self.run_once()
+            time.sleep(self.interval)
