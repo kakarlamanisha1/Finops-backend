@@ -22,33 +22,18 @@ class VisionEngine:
             self.model = None
         else:
             genai.configure(api_key=self.api_key)
-            self.model = None
-            
-            # Use Absolute Model Names to bypass SDK version mapping issues
-            # We try a broad spectrum of Flash models to find one your key has quota for.
-            model_candidates = [
-                "models/gemini-1.5-flash", 
-                "models/gemini-1.5-flash-latest",
-                "models/gemini-1.5-flash-8b",
-                "models/gemini-2.0-flash-exp",
-                "models/gemini-2.5-flash-image" # Keeping this last as it showed 'Limit 0'
-            ]
-            
-            for m_name in model_candidates:
-                try:
-                    logger.info(f" [Vision AI] Testing Absolute Path: {m_name}")
-                    test_model = genai.GenerativeModel(m_name)
-                    # Use a very simple count_tokens or generate_content to verify quota
-                    test_model.generate_content("ping") 
-                    self.model = test_model
-                    logger.info(f" [Vision AI] Connected to: {m_name}")
-                    break
-                except Exception as e:
-                    logger.debug(f" [!] {m_name} failed: {str(e)}")
-                    continue
-            
-            if not self.model:
-                logger.error(" [!] All Gemini models (1.5/2.5) are currently quota-restricted for this key.")
+            # STRICT MODE: Only use Gemini 2.5/2.0 Flash Series
+            self.model_name = "models/gemini-2.0-flash" 
+            try:
+                logger.info(f" [Vision AI] Establishing Strict Connection: {self.model_name}")
+                self.model = genai.GenerativeModel(self.model_name)
+                # Heartbeat test (ensures quota is active)
+                self.model.generate_content("ping") 
+                logger.info(f" [Vision AI] Strict Mode Active: {self.model_name} is READY.")
+            except Exception as e:
+                self.model = None
+                logger.error(f" [!] CRITICAL: Gemini 2.5 Flash is quota-restricted or unavailable: {str(e)}")
+                logger.error("     To fix: Verify your project has 'Gemini 2.0 Flash' enabled in AI Studio.")
 
     def process_image_cognitively(self, image_path: str) -> list:
         """
