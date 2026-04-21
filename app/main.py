@@ -2,6 +2,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.api.ingestion import router as ingestion_router
 from app.api.intelligence import router as intelligence_router
+from app.api.chat import router as chat_router
 from app.core.graph_monitor import start_graph_monitor, scheduler
 
 app = FastAPI(title="Zamil Financial Intelligence API")
@@ -28,6 +29,7 @@ def shutdown_event():
 # Include Routers
 app.include_router(ingestion_router, tags=["Ingestion"])
 app.include_router(intelligence_router, tags=["Intelligence"])
+app.include_router(chat_router, tags=["AI Chatbot"])
 
 @app.get("/")
 async def root():

@@ -19,3 +19,4 @@ azure-identity
 msgraph-core 
 requests 
 python-dotenv
+boto3

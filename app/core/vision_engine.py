@@ -94,37 +94,13 @@ class VisionEngine:
 
     def classify_image(self, image_path: str) -> str:
         """
-        Decision Logic: Decides whether to use local OCR or Gemini Vision.
-        Now using an analytical prompt to avoid misclassification.
+        DEPRECATED — Classification is now handled by rule-based OpenCV 
+        in ImageAnalyzer.classify_locally(). This method is intentionally 
+        disabled to avoid consuming Gemini quota for routing decisions.
+        Always returns TEXT_DOCUMENT to prevent unintended API calls.
         """
-        if not self.model:
-            return "TEXT_DOCUMENT"
-
-        try:
-            img = Image.open(image_path)
-            prompt = (
-                "ACT AS A DOCUMENT ARCHITECT. Analyze the structure of this image carefully. "
-                "IF the image contains ANY of these features: "
-                "- Coordinate axes (X and Y lines) "
-                "- Data bars, trend lines, or plotting points "
-                "- Infographic style data visualization "
-                "- A mix of charts and small descriptive tables "
-                "THEN output exactly: CHART_GRAPH "
-                "\n"
-                "IF the image is primarily: "
-                "- A standard black and white invoice "
-                "- A raw spreadsheet-style table with no graphics "
-                "- A paragraph of text/prose "
-                "THEN output exactly: TEXT_DOCUMENT "
-                "\n"
-                "Final answer must be ONLY one of the two strings: 'CHART_GRAPH' or 'TEXT_DOCUMENT'."
-            )
-            response = self.model.generate_content([prompt, img])
-            result = response.text.strip().upper()
-            
-            if "CHART" in result:
-                return "CHART_GRAPH"
-            return "TEXT_DOCUMENT"
-        except Exception as e:
-            logger.error(f" [!] Classification Error: {str(e)}")
-            return "TEXT_DOCUMENT"
+        logger.warning(
+            " [VisionEngine] classify_image() called but is DISABLED. "
+            "Use ImageAnalyzer.classify_locally() for classification."
+        )
+        return "TEXT_DOCUMENT"
