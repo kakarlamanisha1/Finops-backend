@@ -115,13 +115,25 @@ class GraphEmailMonitor:
         """Main entry point for background polling."""
         logger.info(" [Graph] Polling Microsoft 365 for new financial documents...")
         messages = self.get_delta_messages()
+        
+        logger.info(f" [Graph] Delta sync returned {len(messages)} total message(s).")
+        
         if not messages:
             return
-        
-        # Filter for messages with attachments
-        work_list = [m for m in messages if m.get("hasAttachments", False)]
+            
+        # Filter for messages with attachments and log skipped ones
+        work_list = []
+        for m in messages:
+            subject = m.get("subject", "No Subject")
+            sender = m.get("from", {}).get("emailAddress", {}).get("address", "Unknown Sender")
+            
+            if not m.get("hasAttachments", False):
+                logger.info(f"   [Skip] '{subject}' from {sender} (No attachments)")
+            else:
+                work_list.append(m)
+
         if work_list:
-            logger.info(f" [Graph] Found {len(work_list)} new emails with potential attachments.")
+            logger.info(f" [Graph] Found {len(work_list)} email(s) with attachments. Analyzing keywords...")
             self.download_attachments(work_list)
 
     # =========================
@@ -133,14 +145,22 @@ class GraphEmailMonitor:
 
         for msg in messages:
             message_id = msg.get("id")
-            subject = (msg.get("subject") or "no_subject").replace(" ", "_").lower()
+            raw_subject = msg.get("subject") or "no_subject"
+            subject = raw_subject.replace(" ", "_").lower()
+            sender = msg.get("from", {}).get("emailAddress", {}).get("address", "Unknown Sender")
             
-            # CONDITION-BASED FILTERING
-            keywords = ["report", "invoice", "revenue", "profit", "bu", "zamil", "finops"]
+            # CONDITION-BASED FILTERING (Expanded for Finance)
+            keywords = [
+                "report", "invoice", "revenue", "profit", "bu", "zamil", "finops",
+                "budget", "forecast", "expense", "receipt", "ledger", "statement",
+                "balance", "cash flow", "ebitda", "target", "projection", "actuals",
+                "variance", "p&l", "payable", "receivable", "payroll", "tax", "finance"
+            ]
             if not any(kw in subject for kw in keywords):
+                logger.info(f"   [Skip] '{raw_subject}' from {sender} (Subject failed finance keyword filter)")
                 continue
 
-            logger.info(f"   [-] Processing message: '{subject}'")
+            logger.info(f"   [MATCH] Processing attachments from '{raw_subject}' (Sender: {sender})")
 
             attachments_url = f"{GRAPH_BASE_URL}/users/{self.user_email}/messages/{message_id}/attachments"
             response = requests.get(attachments_url, headers=headers)

@@ -21,8 +21,8 @@ class RagEngine:
         self.db = DatabaseManager()
 
         # Read all config from environment — never hardcode credentials
-        self.region   = os.getenv("AWS_REGION", "ap-south-1")
-        self.model_id = os.getenv("AWS_BEDROCK_MODEL_ID", "meta.llama3-70b-instruct-v1:0")
+        self.region   = os.getenv("AWS_REGION")
+        self.model_id = os.getenv("AWS_BEDROCK_MODEL_ID")
 
         self.bedrock = boto3.client(
             service_name='bedrock-runtime',
@@ -30,7 +30,6 @@ class RagEngine:
             aws_access_key_id=os.getenv("AWS_ACCESS_KEY_ID"),
             aws_secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY")
         )
-        print(f" [RAG] Bedrock client ready → region={self.region}, model={self.model_id}")
 
         # Session memory — keyed by session_id, stores last N exchanges
         self._history: Dict[str, List[Dict[str, str]]] = {}
@@ -177,24 +176,34 @@ RULES:
                 "detail": "Translating natural language to SQLite via Llama 3 70B…"
             })
             sql = self._generate_sql(question, history)
-            thought_steps.append({
-                "step": 2,
-                "title": "SQL Ready",
-                "detail": sql
-            })
+            
+            # Catch conversational/definitional questions that don't need SQL
+            if sql == "NO_SQL":
+                thought_steps.append({
+                    "step": 2,
+                    "title": "Conversational Intent Detected",
+                    "detail": "No database query required. Answering directly."
+                })
+                results, columns = [], []
+            else:
+                thought_steps.append({
+                    "step": 2,
+                    "title": "SQL Ready",
+                    "detail": sql
+                })
 
-            # ── Step 3: Execute
-            thought_steps.append({
-                "step": 3,
-                "title": "Executing Against FinOps DB",
-                "detail": "Running read-only query on finops.db…"
-            })
-            results, columns = self._execute_query(sql)
-            thought_steps.append({
-                "step": 3,
-                "title": "Query Complete",
-                "detail": f"Returned {len(results)} row(s) across {len(columns)} column(s)."
-            })
+                # ── Step 3: Execute
+                thought_steps.append({
+                    "step": 3,
+                    "title": "Executing Against FinOps DB",
+                    "detail": "Running read-only query on finops.db…"
+                })
+                results, columns = self._execute_query(sql)
+                thought_steps.append({
+                    "step": 3,
+                    "title": "Query Complete",
+                    "detail": f"Returned {len(results)} row(s) across {len(columns)} column(s)."
+                })
 
             # ── Step 4: Interpret
             thought_steps.append({
@@ -287,6 +296,7 @@ STRICT RULES:
 4. Return ONLY the raw SQL. No backticks, no markdown, no explanation.
 5. Always ORDER BY Date DESC unless the question implies otherwise.
 6. Use LIMIT 20 unless asking for totals or rankings.
+7. If the question is conversational, definitional or does not require a database query, return EXACTLY the single word: NO_SQL
 <|eot_id|><|start_header_id|>user<|end_header_id|>
 
 Current Question: {question}

@@ -25,11 +25,11 @@ class VisionEngine:
             # STRICT MODE: Only use Gemini 2.5/2.0 Flash Series
             self.model_name = "models/gemini-2.5-flash" 
             try:
-                logger.info(f" [Vision AI] Establishing Strict Connection: {self.model_name}")
+                logger.debug(f" [Vision AI] Establishing Strict Connection: {self.model_name}")
                 self.model = genai.GenerativeModel(self.model_name)
                 # Heartbeat test (ensures quota is active)
                 self.model.generate_content("ping") 
-                logger.info(f" [Vision AI] Strict Mode Active: {self.model_name} is READY.")
+                logger.debug(f" [Vision AI] Strict Mode Active: {self.model_name} is READY.")
             except Exception as e:
                 self.model = None
                 logger.error(f" [!] CRITICAL: Gemini 2.5 Flash is quota-restricted or unavailable: {str(e)}")

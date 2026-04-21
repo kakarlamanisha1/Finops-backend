@@ -18,30 +18,8 @@ def run_graph_ingestion():
 
         monitor = GraphEmailMonitor()
 
-        # Step 1: Fetch emails
-        messages = monitor.get_delta_messages()
-        logger.info(f"Total messages fetched: {len(messages)}")
-
-        # Step 2: Debug sample
-        monitor.debug_messages(messages)
-
-        # Step 3: Filter emails
-        filtered = monitor.filter_messages(messages)
-        logger.info(f"Filtered messages (with attachments): {len(filtered)}")
-
-        if not filtered:
-            logger.warning("⚠️ No emails with attachments found")
-            return
-
-        # Step 4: Download attachments
-        files = monitor.download_attachments(filtered)
-
-        if not files:
-            logger.warning("⚠️ No downloadable file attachments found")
-        else:
-            logger.info("✅ Downloaded files:")
-            for f in files:
-                print(f"📄 {f}")
+        # Just trigger the main background loop once
+        monitor.poll_and_process()
 
         logger.info("✅ Graph ingestion test completed")
 

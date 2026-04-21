@@ -1,1 +1,1 @@
-https://graph.microsoft.com/v1.0/users/assist@forgebyte.ai/mailFolders('inbox')/messages/delta?$deltatoken=LztZwWjo5IivWBhyxw5rAJ3jFkOG4Omoq1maISC0r1JeQy6eo6G023nCaEuXK6pcF9vRuRaBRqIAq4jHzgG5bVxVsb6Dm8ip4VzaS-Egsn8.oZJQEmW_RfKYK757AzFeU11es7hEbO8CmNnGyxBSEyM
+https://graph.microsoft.com/v1.0/users/assist@forgebyte.ai/mailFolders('inbox')/messages/delta?$deltatoken=LztZwWjo5IivWBhyxw5rAMIRV69sRhce-s9HR1-rYEh31rlxIBW6sHHymdqTGEAVxm2-ba04JcmcOF0icaEEWa3ouUxYbBEnYwXefLEE9NM.LRlj-Bx_pSGbDTE66C-K79bZK8BsG93f_W-wowKvLSQ

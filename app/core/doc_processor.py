@@ -63,7 +63,7 @@ class DocProcessor:
         # PaddleOCR — used for all text/invoice/scanned document images
         try:
             self.ocr_engine = PaddleOCR(use_angle_cls=True, lang='en', enable_mkldnn=False)
-            logger.info(" [DocProcessor] PaddleOCR initialized successfully.")
+            logger.debug(" [DocProcessor] PaddleOCR initialized successfully.")
         except Exception as e:
             self.ocr_engine = None
             logger.warning(f" [!] PaddleOCR init failed: {e}. Scanned docs will fall back to Gemini Vision.")
