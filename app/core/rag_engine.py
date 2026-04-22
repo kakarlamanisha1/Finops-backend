@@ -80,35 +80,24 @@ No Business Units registered yet. Ask the user to ingest financial data first.
         )
 
         return f"""
-DATABASE: finops.db (SQLite)
-REGISTERED BUs: {bu_list}
+DB: finops.db (SQLite) | BUs: {bu_list}
 
-TABLE MAPPING (use EXACTLY these table names in SQL — never guess):
+TABLES (use exact names):
 {mapping_lines}
 
-EVERY insight and forecast table has these columns:
-  bu_name (alias added by UNION ALL), Date (TEXT YYYY-MM-DD), BU_ID (TEXT),
-  Net_Revenue (REAL), Target_Revenue (REAL), Forecast_Revenue (REAL),
-  EBITDA (REAL), EBITDA_Percentage (REAL),
-  Net_Profit (REAL), Net_Profit_Percentage (REAL),
-  Cash_Inflow (REAL), Cash_Outflow (REAL), Net_Cash_Flow (REAL),
-  Working_Capital (REAL), Receivables (REAL), Payables (REAL), Inventory (REAL),
-  DSO (REAL), DPO (REAL), Inventory_Days (REAL),
-  COGS (REAL), OpEx (REAL), Travel_Exp (REAL),
-  Revenue_vs_Target_Percentage (REAL), Revenue_Growth_Percentage (REAL),
-  Variance_Amount (REAL), Forecast_Accuracy (REAL),
-  Data_Confidence_Score (REAL), Risk_Severity (TEXT), Risk_Alert_Type (TEXT)
+KEY COLUMNS (every insights/forecasts table):
+  bu_name, Date, BU_ID, Net_Revenue, Target_Revenue, Forecast_Revenue,
+  EBITDA, Net_Profit, Cash_Inflow, Cash_Outflow, Net_Cash_Flow,
+  Working_Capital, DSO, DPO, COGS, OpEx, Travel_Exp,
+  Revenue_vs_Target_Percentage, Revenue_Growth_Percentage, Risk_Severity
 
-=== CRITICAL: PRE-BUILT UNION ALL TEMPLATE (copy and adapt this for ALL-BU queries) ===
+=== UNION ALL TEMPLATE (use for cross-BU queries) ===
 {union_all_template}
 
-=== SINGLE-BU EXAMPLE (adapt this when user asks about one specific BU) ===
+=== SINGLE-BU EXAMPLE ===
 {single_bu_example}
 
-RULES:
-- "all BUs" / "across all units" / "compare" → USE the UNION ALL template above
-- "BU-X only" / "that BU" / specific name  → query only that BU's table directly
-- Always include bu_name column when querying multiple BUs so results are labelled
+RULE: multi-BU → UNION ALL template | single BU → query its table directly
 """
 
 
@@ -211,7 +200,7 @@ RULES:
                 "title": "Generating CFO Insight",
                 "detail": "Llama 3 70B analysing results for executive-level summary…"
             })
-            explanation = self._explain_results(question, sql, results, columns, history)
+            explanation = self._explain_results(question, sql, results[:8], columns, history)
 
             # ── Step 5: Viz
             viz_type = self._recommend_viz(results, columns)
@@ -256,15 +245,18 @@ RULES:
         # Keep only the last N exchanges
         self._history[session_id] = self._history[session_id][-self._max_history:]
 
-    def _format_history(self, history: List[Dict[str, str]]) -> str:
-        """Formats history list into a clean readable block for the LLM prompt."""
+    def _format_history(self, history: List[Dict[str, str]], max_turns: int = 2) -> str:
+        """Formats last N history turns into a compact block for the LLM prompt."""
         if not history:
-            return "No prior conversation."
+            return "None."
+        # Only use the most recent turns to avoid token overflow
+        recent = history[-max_turns:]
         lines = []
-        for i, turn in enumerate(history, 1):
-            lines.append(f"Turn {i}:")
-            lines.append(f"  User: {turn['q']}")
-            lines.append(f"  Assistant: {turn['a'][:300]}..." if len(turn['a']) > 300 else f"  Assistant: {turn['a']}")
+        for i, turn in enumerate(recent, 1):
+            q = turn['q'][:150] + '...' if len(turn['q']) > 150 else turn['q']
+            a = turn['a'][:200] + '...' if len(turn['a']) > 200 else turn['a']
+            lines.append(f"Q{i}: {q}")
+            lines.append(f"A{i}: {a}")
         return "\n".join(lines)
 
     def clear_session(self, session_id: str):
@@ -386,7 +378,7 @@ RESPONSE GUIDELINES:
 3. Highlight trends (up, down, stable) with specific percentages.
 4. Flag anomalies if any data point looks unusual.
 5. If no data returned, explain why and suggest what to check.
-6. Keep the response to 3-5 concise sentences. No filler.
+6. Keep the response to 2-3 concise sentences. No filler.
 <|eot_id|><|start_header_id|>user<|end_header_id|>
 
 Provide the executive summary:
@@ -396,7 +388,7 @@ Provide the executive summary:
             modelId=self.model_id,
             body=json.dumps({
                 "prompt": prompt,
-                "max_gen_len": 512,
+                "max_gen_len": 300,
                 "temperature": 0.2,
                 "top_p": 0.9
             })

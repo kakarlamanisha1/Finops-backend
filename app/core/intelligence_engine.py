@@ -53,6 +53,7 @@ class IntelligenceEngine:
                 master_records[key] = {
                     'Date': date_key,
                     'BU_ID': bu_id,
+                    'BU_Name': row.get('BU_Name', self.bu_name),
                     'Processing_Status': status
                 }
             

@@ -6,7 +6,7 @@ logger = logging.getLogger(__name__)
 
 
 class EmailIngestionScheduler:
-    def __init__(self, interval_seconds=300):  # 5 minutes
+    def __init__(self, interval_seconds=60):  # 1 minute
         self.interval = interval_seconds
         self.monitor = GraphEmailMonitor()
 

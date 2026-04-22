@@ -79,6 +79,9 @@ class XGBoostForecaster:
             print(f" [Forecaster] Insufficient data ({len(df_bu)} rows). Skipping.")
             return df_bu
 
+        if "Processing_Status" not in df_bu.columns:
+            df_bu["Processing_Status"] = "Verified"
+
         df_bu = df_bu[df_bu["Processing_Status"].isna() | (df_bu["Processing_Status"] == "Verified")].copy()
         df_bu = df_bu.sort_values("Date").reset_index(drop=True)
 

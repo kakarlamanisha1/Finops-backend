@@ -230,5 +230,5 @@ def start_graph_monitor():
     """Initializes the Microsoft Graph polling service."""
     logger.info(" [Monitor] Starting Microsoft Graph Ingestion Worker (Interval: 5m)")
     # We use a wrapper since scheduler doesn't like class methods directly easily in some setups
-    scheduler.add_job(monitor.poll_and_process, 'interval', minutes=5)
+    scheduler.add_job(monitor.poll_and_process, 'interval', minutes=1)
     scheduler.start()
