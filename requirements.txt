@@ -21,4 +21,5 @@ requests
 python-dotenv
 boto3
 psycopg2-binary
-cryptography
+cryptography
+redis

@@ -35,10 +35,13 @@ async def startup_event():
 def shutdown_event():
     scheduler.shutdown()
 
-# Include Routers
-app.include_router(ingestion_router, tags=["Ingestion"])
-app.include_router(intelligence_router, tags=["Intelligence"])
-app.include_router(chat_router, tags=["AI Chatbot"])
+# Include Routers with /api prefix (Production Standard)
+app.include_router(ingestion_router, prefix="/api", tags=["Ingestion"])
+app.include_router(intelligence_router, prefix="/api", tags=["Intelligence"])
+app.include_router(chat_router, prefix="/api", tags=["AI Chatbot"])
+
+# Compatibility Bridge: Allow existing UI to find suggested prompts at root
+app.include_router(chat_router, tags=["Compatibility"])
 
 @app.get("/")
 async def root():

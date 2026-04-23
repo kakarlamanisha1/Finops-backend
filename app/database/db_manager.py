@@ -128,6 +128,15 @@ class DatabaseManager:
                             performance_metadata TEXT
                         )
                     """)
+                    cur.execute("""
+                        CREATE TABLE IF NOT EXISTS chat_history (
+                            id SERIAL PRIMARY KEY,
+                            session_id VARCHAR(255) NOT NULL,
+                            question TEXT NOT NULL,
+                            answer TEXT NOT NULL,
+                            timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                        )
+                    """)
                     conn.commit()
         else:
             with self._conn() as conn:
@@ -141,6 +150,15 @@ class DatabaseManager:
                         last_analyse TIMESTAMP,
                         last_accuracy REAL,
                         performance_metadata TEXT
+                    )
+                """)
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS chat_history (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        session_id TEXT NOT NULL,
+                        question TEXT NOT NULL,
+                        answer TEXT NOT NULL,
+                        timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     )
                 """)
                 # Migration for V6 registry columns
@@ -402,3 +420,54 @@ class DatabaseManager:
             with self._conn() as conn:
                 rows = conn.execute("SELECT bu_name FROM _bu_registry ORDER BY bu_name").fetchall()
                 return [r[0] for r in rows]
+
+    def save_chat(self, session_id: str, question: str, answer: str):
+        if self.use_postgres:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("""
+                        INSERT INTO chat_history (session_id, question, answer)
+                        VALUES (%s, %s, %s)
+                    """, (session_id, question, answer))
+                conn.commit()
+        else:
+            with self._conn() as conn:
+                conn.execute("""
+                    INSERT INTO chat_history (session_id, question, answer)
+                    VALUES (?, ?, ?)
+                """, (session_id, question, answer))
+                conn.commit()
+
+    def get_recent_chat(self, session_id: str, limit: int = 3) -> List[Dict]:
+        if self.use_postgres:
+            with self._conn() as conn:
+                with conn.cursor(cursor_factory=extras.RealDictCursor) as cur:
+                    try:
+                        cur.execute("""
+                            SELECT question as q, answer as a FROM chat_history 
+                            WHERE session_id = %s ORDER BY timestamp ASC
+                        """, (session_id,))
+                        rows = cur.fetchall()
+                    except: return []
+        else:
+            with self._conn() as conn:
+                try:
+                    rows = conn.execute("""
+                        SELECT question as q, answer as a FROM chat_history 
+                        WHERE session_id = ? ORDER BY timestamp ASC
+                    """, (session_id,)).fetchall()
+                except: return []
+        
+        formatted = [{"q": r["q"], "a": r["a"]} for r in rows]
+        return formatted[-limit:] if formatted else []
+
+    def delete_chat_history(self, session_id: str):
+        if self.use_postgres:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM chat_history WHERE session_id = %s", (session_id,))
+                conn.commit()
+        else:
+            with self._conn() as conn:
+                conn.execute("DELETE FROM chat_history WHERE session_id = ?", (session_id,))
+                conn.commit()

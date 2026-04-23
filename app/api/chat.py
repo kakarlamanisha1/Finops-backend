@@ -99,3 +99,13 @@ async def clear_session(session_id: str):
     """Clears the server-side conversation memory for a given session."""
     rag.clear_session(session_id)
     return {"status": "cleared", "session_id": session_id}
+
+
+@router.get("/chat/history/{session_id}")
+async def get_chat_history(session_id: str, limit: int = 10):
+    """
+    Fetches the persistent chat history from PostgreSQL.
+    Use this to restore the chat UI when switching tabs or refreshing.
+    """
+    history = rag.db.get_recent_chat(session_id, limit=limit)
+    return {"history": history, "session_id": session_id}
