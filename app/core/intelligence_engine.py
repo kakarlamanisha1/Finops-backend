@@ -73,37 +73,36 @@ class IntelligenceEngine:
             rec['Revenue_vs_Target_Percentage'] = (active_rev / target * 100) if target > 0 else 0
 
             # --- Panel 2: Profitability & EBITDA % ---
-            cogs = row.get('COGS', 0)
-            opex = row.get('OpEx', 0)
-            travel_exp = row.get('Travel_Exp', 0)
-            
-            ebitda = active_rev - (cogs + opex + travel_exp)
+            cogs = float(row.get('COGS', 0) or 0)
+            opex = float(row.get('OpEx', 0) or 0)
+            travel_exp_raw = row.get('Travel_Exp', 0)
+            travel_exp = float(travel_exp_raw) if (travel_exp_raw is not None and travel_exp_raw == travel_exp_raw) else 0.0
+
+            # EBITDA = Revenue - COGS - OpEx (Travel is NOT part of EBITDA)
+            ebitda = active_rev - (cogs + opex)
             rec['EBITDA'] = ebitda
             rec['EBITDA_Percentage'] = (ebitda / active_rev * 100) if active_rev > 0 else 0
-            
-            rec['Net_Profit'] = ebitda
+
+            # Net Profit = EBITDA - Travel Expenses
+            rec['Net_Profit'] = ebitda - travel_exp
             rec['Net_Profit_Percentage'] = (rec['Net_Profit'] / active_rev * 100) if active_rev > 0 else 0
-            rec['Margin_Bridge'] = ebitda
+            rec['Margin_Bridge'] = rec['Net_Profit']
 
             # --- Panel 4: Net Cash Flow ---
-            inflow = row.get('Cash_Inflow', 0)
-            if pd.isna(inflow): inflow = 0
-            
-            outflow = row.get('Cash_Outflow', 0)
-            if pd.isna(outflow): outflow = 0
-            
-            # Predictive Fallback: If dataset lacks native cash flow columns, derive from profitability
-            # Predictive Fallback: Use Forecast as baseline for projections
+            inflow_raw  = row.get('Cash_Inflow', 0)
+            outflow_raw = row.get('Cash_Outflow', 0)
+            inflow  = float(inflow_raw)  if (inflow_raw  is not None and inflow_raw  == inflow_raw)  else 0.0
+            outflow = float(outflow_raw) if (outflow_raw is not None and outflow_raw == outflow_raw) else 0.0
+
+            # Predictive Fallback: derive cash flow from profitability if raw columns are absent
             calc_base = forecast if rec.get('Processing_Status') == 'Projected' else net_rev
             if inflow == 0 and outflow == 0 and calc_base > 0:
-                inflow = calc_base * 0.96  # proxy for 96% collection execution
-                travel_exp_cf = row.get('Travel_Exp', 0)
-                if pd.isna(travel_exp_cf): travel_exp_cf = 0
-                outflow = cogs + opex + travel_exp_cf
-                
-            rec['Cash_Inflow'] = inflow
-            rec['Cash_Outflow'] = outflow
-            rec['Net_Cash_Flow'] = inflow - outflow
+                inflow  = calc_base * 0.96          # 96% collection execution proxy
+                outflow = cogs + opex + travel_exp  # already NaN-safe from above
+
+            rec['Cash_Inflow']    = inflow
+            rec['Cash_Outflow']   = outflow
+            rec['Net_Cash_Flow']  = inflow - outflow
             rec['Liquidity_Status'] = 'Overperforming' if rec['Net_Cash_Flow'] > 0 else 'Stability Alert'
 
             # --- Working Capital Cycle (DSO, DPO, Inv Days) ---
@@ -140,26 +139,50 @@ class IntelligenceEngine:
                 rec['Variance_Amount'] = f_net - f_fc
                 rec['Variance_Percentage'] = (rec['Variance_Amount'] / f_fc * 100) if f_fc > 0 else 0.0
 
-            # --- Panel 6: Expense & Machine Learning Anomaly Detection ---
+            # --- Panel 6: Statistical Anomaly Detection (Z-Score) ---
             rec['COGS'] = cogs
             rec['OpEx'] = opex
             rec['Fixed_Cost'] = row.get('Fixed_Cost', 0)
             rec['Variable_Cost'] = row.get('Variable_Cost', 0)
             rec['Travel_Exp'] = travel_exp
             
-            # 1. Rule-based: Travel Spikes
-            avg_travel = self._get_session_avg_travel(session_history, bu_id)
-            rec['Anomaly_Travel_Flag'] = 1 if travel_exp > (avg_travel * 1.4) and avg_travel > 0 else 0
+            # Use Statistics from History to detect Outliers
+            bu_hist = hist_df[hist_df['BU_ID'] == bu_id] if not hist_df.empty else pd.DataFrame()
+            
+            # 1. Travel Spend (Z-Score > 2.5 is a 99% Outlier)
+            if not bu_hist.empty and len(bu_hist) > 3:
+                travel_mean = bu_hist['Travel_Exp'].mean()
+                travel_std  = bu_hist['Travel_Exp'].std()
+                if travel_std > 0:
+                    z_travel = (travel_exp - travel_mean) / travel_std
+                    rec['Anomaly_Travel_Flag'] = 1 if z_travel > 2.5 else 0
+                    rec['Travel_Z_Score'] = round(z_travel, 2)
+                else:
+                    rec['Anomaly_Travel_Flag'] = 0
+            else:
+                # Fallback to 40% rule if no history exists
+                avg_travel = self._get_session_avg_travel(session_history, bu_id)
+                rec['Anomaly_Travel_Flag'] = 1 if travel_exp > (avg_travel * 1.4) and avg_travel > 0 else 0
 
-            # 2. Machine Learning: Structural Outliers (Isolation Forest)
-            # We look for rows where the Expense-to-Revenue ratio is statistically "weird"
-            # (Implemented internally in the detector service)
-            rec['Anomaly_Structural_Flag'] = 1 if (opex + cogs) > (active_rev * 1.1) and active_rev > 0 else 0 
+            # 2. Revenue / Target Gap (Historical Deviation)
+            rec['Anomaly_Target_Gap_Flag'] = 1 if active_rev < (target * 0.92) else 0
 
-            # 3. EBITDA High-Risk Anomaly (>45%)
-            rec['Anomaly_EBITDA_High_Flag'] = 1 if rec['EBITDA_Percentage'] > 45 else 0
-            # 4. Target Gap Risk
-            rec['Anomaly_Target_Gap_Flag'] = 1 if active_rev < (target * 0.95) else 0
+            # 3. EBITDA Sanity Check (Z-Score on Margin)
+            if not bu_hist.empty and len(bu_hist) > 3:
+                eb_mean = bu_hist['EBITDA_Percentage'].mean()
+                eb_std  = bu_hist['EBITDA_Percentage'].std()
+                if eb_std > 0:
+                    z_eb = (rec['EBITDA_Percentage'] - eb_mean) / eb_std
+                    # Flag if margin is way higher or lower than usual
+                    rec['Anomaly_EBITDA_High_Flag'] = 1 if abs(z_eb) > 2.5 else 0
+                else:
+                    rec['Anomaly_EBITDA_High_Flag'] = 0
+            else:
+                rec['Anomaly_EBITDA_High_Flag'] = 1 if rec['EBITDA_Percentage'] > 45 else 0
+            
+            # 4. Structural Outlier (Cost-to-Rev imbalance)
+            rec['Anomaly_Structural_Flag'] = 1 if (opex + cogs) > (active_rev * 1.15) and active_rev > 0 else 0 
+
 
 
             # --- Panel 7: Growth & Risks (Sequential) ---
@@ -201,9 +224,11 @@ class IntelligenceEngine:
 
     def _generate_ai_summary(self, r):
         """
-        CFO-grade AI summary: every claim is backed by the absolute number
-        or formula so the reader can verify without switching screens.
+        Diagnostic AI Summary (Bridge Logic):
+        Links Revenue → EBITDA → Cash Flow to explain the 'Why' behind the numbers.
         """
+        status    = r.get('Processing_Status', 'Verified')
+        is_proj   = status == 'Projected'
         rev_pct   = r.get('Revenue_vs_Target_Percentage', 0)
         ebitda_pct = r.get('EBITDA_Percentage', 0)
         ebitda_abs = r.get('EBITDA', 0)
@@ -212,67 +237,58 @@ class IntelligenceEngine:
         cash_flow = r.get('Net_Cash_Flow', 0)
         wc        = r.get('Working_Capital', 0)
         recv      = r.get('Receivables', 0)
-        inv       = r.get('Inventory', 0)
         payb      = r.get('Payables', 0)
+        dso       = r.get('DSO', 0)
         variance  = net_rev - target
 
         def fmt(v):
-            """$XM or $XK with sign."""
             s = "-" if v < 0 else "+"
             a = abs(v)
-            if a >= 1_000_000:
-                return f"{s}${a/1_000_000:.2f}M"
+            if a >= 1_000_000: return f"{s}${a/1_000_000:.2f}M"
             return f"{s}${a/1_000:.0f}K"
 
         parts = []
 
-        # 1. Revenue vs Target
+        # 1. Revenue & Strategy Bridge
+        prefix = "Projection:" if is_proj else "Actuals:"
         if rev_pct >= 100:
             parts.append(
-                f"Revenue is tracking {rev_pct - 100:.1f}% above target "
-                f"({fmt(variance)} favorable variance on {fmt(target)[1:]} base)."
+                f"{prefix} Revenue is tracking {rev_pct - 100:.1f}% above target "
+                f"({fmt(variance)} favorable variance)."
             )
         else:
             parts.append(
-                f"Revenue is {100 - rev_pct:.1f}% below target "
-                f"({fmt(variance)} unfavorable variance on {fmt(target)[1:]} base)."
+                f"{prefix} Revenue is {100 - rev_pct:.1f}% below target "
+                f"({fmt(variance)} gap vs {fmt(target)[1:]} budget)."
             )
 
-        # 2. EBITDA with absolute + benchmark
-        if ebitda_pct > 45:
-            note = "SUSPICIOUSLY HIGH (likely cost under-reporting or one-time gain) — audit required"
-        elif ebitda_pct > 40:
-            note = "above typical SaaS range (20–40%) — review efficiency/deferrals"
-        elif ebitda_pct >= 20:
-            note = "within healthy SaaS range (20–40%)"
+        # 2. Profitability Bridge (Linking Revenue to Cost Control)
+        if ebitda_pct >= 20:
+            note = "Margins are healthy, reflecting strong OpEx discipline"
         else:
-            note = "below 20% threshold — operational cost review recommended"
+            note = "Margin compression identified — overhead review recommended"
+        
         parts.append(
-            f"EBITDA is {ebitda_pct:.1f}% (${abs(ebitda_abs)/1_000:.0f}K absolute) — {note}."
+            f"EBITDA is {ebitda_pct:.1f}% (${abs(ebitda_abs)/1_000:.0f}K) — {note}."
         )
 
-        # 3. Cash Flow bridge note (EBITDA → WC → CF)
-        parts.append(
-            f"Net Cash Flow is ${cash_flow/1_000:.0f}K "
-            f"(bridge: EBITDA ${ebitda_abs/1_000:.0f}K ± WC ${wc/1_000:.0f}K)."
-        )
+        # 3. Liquidity Bridge (Linking Profit to Cash)
+        # Explain why cash != profit
+        cash_diff = cash_flow - ebitda_abs
+        if abs(cash_diff) > (ebitda_abs * 0.1): # 10% variance threshold
+            reason = "strong collections" if cash_diff > 0 else f"high Receivables (DSO: {dso:.0f} days)"
+            parts.append(
+                f"Net Cash Flow is {fmt(cash_flow)} — the gap vs EBITDA is driven by {reason}."
+            )
+        else:
+            parts.append(f"Net Cash Flow of {fmt(cash_flow)} is closely aligned with operational profit.")
 
-        # 4. Working Capital formula
-        parts.append(
-            f"Working Capital = Rec ${recv/1_000:.0f}K + Inv ${inv/1_000:.0f}K − Pay ${payb/1_000:.0f}K = ${wc/1_000:.0f}K."
-        )
-
-        # 5. Anomaly flags
+        # 4. Critical Alerts
         if r.get('Anomaly_Travel_Flag'):
-            travel = r.get('Travel_Exp', 0)
-            parts.append(
-                f"⚠ T&E spend (${travel/1_000:.0f}K) is >40% above rolling average — review required."
-            )
+            parts.append(f"⚠ Alert: Travel spend is significantly above historical benchmarks.")
 
         if wc < 0:
-            parts.append(
-                f"⚠ Negative Working Capital (${wc/1_000:.0f}K) — payables exceed receivables + inventory, liquidity risk."
-            )
+            parts.append(f"⚠ Warning: Negative Working Capital (${wc/1_000:.0f}K) suggests a looming liquidity crunch.")
 
         return " ".join(parts)
 

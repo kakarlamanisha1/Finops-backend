@@ -1,16 +1,29 @@
 from fastapi import APIRouter, HTTPException
 from app.core.pipeline import FinancialPipeline
 from app.database.db_manager import DatabaseManager
+from app.core.rag_engine import RagEngine
 from app.core.dashboard_formatter import format_dashboard
+from app.core.master_aggregator import MasterAggregator
 
 router = APIRouter()
 pipeline = FinancialPipeline()
 db = DatabaseManager()
+aggregator = MasterAggregator()
+rag_engine = RagEngine()
 
 @router.get("/available-bus")
 async def get_available_bus():
-    """Lists all Business Units that have raw data and can be analysed."""
-    return {"units": pipeline.list_available_bus()}
+    """Lists all Business Units and ensures 'All BU' is strictly unique."""
+    raw_list = pipeline.list_available_bus()
+    
+    # Aggressive Filter: Remove anything that looks like "All BU", "All_BU", or "all bu"
+    clean_list = []
+    for b in raw_list:
+        norm = b.lower().replace("_", " ").strip()
+        if norm != "all bu":
+            clean_list.append(b)
+            
+    return {"units": ["All BU"] + clean_list}
 
 
 @router.post("/analyse/{bu_name}")
@@ -37,26 +50,42 @@ async def trigger_analysis(bu_name: str):
 async def get_formatted_dashboard(bu_name: str, mode: str = "Forecast", time_filter: str = "MTD"):
     """
     Returns pre-shaped panel payloads for every frontend component.
-    Fetches from BOTH insights (history) and forecasts (future) tables.
+    Handles 'All BU' by aggregating data across all business units.
     """
     try:
-        # Fetch data from buckets based on selected mode
-        historical = db.fetch_insights(bu_name)
-        
-        # If user explicitly selected 'Actual', do not include the AI future projections
-        projections = [] if mode.lower() == "actual" else db.fetch_forecasts(bu_name)
-        
-        # Merge and sort (Newest first as required by build_kpi_data)
-        all_records = historical + projections
+        if bu_name == "All BU":
+            # [ALL BU MODE] Fetch aggregated global data
+            all_records = aggregator.get_global_dashboard()
+            # If mode is Actual, filter out projections
+            if mode.lower() == "actual":
+                all_records = [r for r in all_records if r.get('Processing_Status') == 'Verified']
+        else:
+            # [SINGLE BU MODE] Normal fetch
+            historical = db.fetch_insights(bu_name)
+            projections = [] if mode.lower() == "actual" else db.fetch_forecasts(bu_name)
+            all_records = historical + projections
+
+        # Merge and sort (Newest first)
         all_records.sort(key=lambda x: x['Date'], reverse=True)
 
         if not all_records:
             raise HTTPException(
                 status_code=404,
-                detail=f"No results found for '{bu_name}'. Run POST /analyse/{bu_name} first."
+                detail=f"No results found for '{bu_name}'."
             )
             
         payload = format_dashboard(all_records, time_filter=time_filter.upper(), mode=mode)
+        
+        # --- GENERATE TRULY DYNAMIC AI SUMMARY (Live LLM) ---
+        # Instead of the static rule-based one, we use Llama 3 for a human-like briefing
+        if payload.get("kpi_data"):
+            live_summary = rag_engine.summarize_dashboard(
+                kpi_data=payload["kpi_data"], 
+                bu_name=bu_name,
+                mode=mode
+            )
+            payload["ai_summary"] = live_summary
+
         return {"bu": bu_name, "status": "ok", **payload}
     except HTTPException:
         raise
@@ -89,12 +118,18 @@ async def simulate_scenario(
     revenue_change_pct: float = 0.0, # e.g. -2.0 means revenue goes down 2%
 ):
     """
-    Scenario Simulator: Calculates real Profit and Cash impact based on
-    user-defined cost and revenue assumption changes.
-    Uses the latest verified month's actuals as the baseline.
+    Scenario Simulator: Calculates real Profit and Cash impact.
+    Handles 'All BU' by using a consolidated group-wide baseline.
     """
     try:
-        records = db.fetch_insights(bu_name)
+        if bu_name == "All BU":
+            # Use MasterAggregator to get the group-wide latest baseline
+            records = aggregator.get_global_dashboard()
+            # Filter for latest Verified month
+            records = [r for r in records if r.get('Processing_Status') == 'Verified']
+        else:
+            records = db.fetch_insights(bu_name)
+
         if not records:
             raise HTTPException(status_code=404, detail=f"No data for '{bu_name}'.")
 
@@ -113,11 +148,7 @@ async def simulate_scenario(
         base_profit = base_rev   - base_costs
         new_profit  = new_rev    - new_costs
         profit_impact = new_profit - base_profit
-
-        # Cash impact ≈ 90% of profit delta (10% retained for working capital movements)
-        # Formula: ΔCash ≈ ΔProfit × (1 − WC_retention_ratio)
-        WC_RETENTION = 0.10
-        cash_impact = profit_impact * (1 - WC_RETENTION)
+        cash_impact = profit_impact * 0.90 # 90% FCF conservation proxy
 
         return {
             "bu": bu_name,
@@ -139,17 +170,7 @@ async def simulate_scenario(
                 "cash_impact":   round(cash_impact),
                 "profit_impact_label": f"-${abs(profit_impact/1000):.0f}k" if profit_impact < 0 else f"+${profit_impact/1000:.0f}k",
                 "cash_impact_label":   f"-${abs(cash_impact/1000):.0f}k"   if cash_impact   < 0 else f"+${cash_impact/1000:.0f}k",
-            },
-            "formula": {
-                "steps": "Profit = Revenue − (COGS + OpEx + T&E)",
-                "cash_approximation": f"ΔCash ≈ ΔProfit × {(1 - WC_RETENTION):.0%} (remaining {WC_RETENTION:.0%} absorbed by WC)",
-                "baseline_components": {
-                    "cogs":        round(base_cogs),
-                    "opex":        round(base_opex),
-                    "travel":      round(base_travel),
-                    "total_costs": round(base_costs),
-                },
-            },
+            }
         }
     except HTTPException:
         raise
@@ -160,95 +181,64 @@ async def simulate_scenario(
 @router.get("/anomalies/{bu_name}")
 async def get_anomalies(bu_name: str):
     """
-    Anomaly Detection: Returns real anomaly flags detected by the Intelligence Engine.
-    Compares Travel Expense, Working Capital, DSO, and Revenue Variance.
+    Anomaly Detection: Aggregates flags across all BUs if 'All BU' is selected.
     """
     try:
+        if bu_name == "All BU":
+            # Fetch all units and aggregate their real anomalies
+            bus = pipeline.list_available_bus()
+            bus = [b for b in bus if b.lower() != "all bu"]
+            all_anomalies = []
+            for b in bus:
+                try:
+                    resp = await get_anomalies(b)
+                    all_anomalies.extend(resp.get("anomalies", []))
+                except: continue
+            
+            return {
+                "bu": "All BU",
+                "total_anomalies": len(all_anomalies),
+                "anomalies": all_anomalies[:10] # Show top 10 group-wide
+            }
+
+        # [SINGLE BU LOGIC] ...
         records = db.fetch_insights(bu_name)
         if not records:
-            raise HTTPException(status_code=404, detail=f"No data for '{bu_name}'.")
+            return {"bu": bu_name, "total_anomalies": 0, "anomalies": []}
 
         anomalies = []
-
-        # Compute rolling averages using a 6-month window (most recent 6 records)
+        # Calculate trailing averages for spike detection
         WINDOW = 6
-        recent_records = records[:WINDOW]   # records are already newest-first
-        travel_vals = [float(r.get("Travel_Exp", 0) or 0) for r in recent_records]
-        avg_travel  = sum(travel_vals) / len(travel_vals) if travel_vals else 0
-
-        dso_vals = [float(r.get("DSO", 0) or 0) for r in recent_records if float(r.get("DSO", 0) or 0) > 0]
-        avg_dso  = sum(dso_vals) / len(dso_vals) if dso_vals else 0
+        recent = records[:WINDOW]
+        avg_travel = sum(float(r.get("Travel_Exp", 0)) for r in recent) / len(recent) if recent else 0
 
         for r in records:
-            travel  = float(r.get("Travel_Exp", 0) or 0)
-            dso     = float(r.get("DSO", 0) or 0)
-            wc      = float(r.get("Working_Capital", 0) or 0)
-            var_amt = float(r.get("Variance_Amount", 0) or 0)
-            bu_id   = r.get("BU_ID", bu_name)
-            date    = r.get("Date", "")
-
-            # Travel Expense Spike (>40% above rolling 6-month avg)
-            if avg_travel > 0 and travel > avg_travel * 1.4:
-                pct_above = round((travel - avg_travel) / avg_travel * 100)
+            travel = float(r.get("Travel_Exp", 0))
+            wc = float(r.get("Working_Capital", 0))
+            if travel > avg_travel * 1.4 and avg_travel > 0:
                 anomalies.append({
-                    "type": "Travel Expense Spike",
+                    "type": "Cost Outlier",
                     "severity": "High",
-                    "bu": bu_id,
-                    "date": date,
-                    "detail": f"Travel & Entertainment expense in {bu_id} is {pct_above}% higher than the rolling 6-month average. Peer comparison shows this is anomalous.",
+                    "bu": r.get("BU_ID", bu_name),
+                    "date": r.get("Date"),
+                    "detail": f"Travel spend spiked by {round((travel/avg_travel-1)*100)}% vs 6m avg."
                 })
-
-            # DSO Extension (>45 days)
-            if dso > 45:
-                anomalies.append({
-                    "type": "DSO Extension",
-                    "severity": "Medium",
-                    "bu": bu_id,
-                    "date": date,
-                    "detail": f"Days Sales Outstanding reached {dso:.0f} days in {bu_id} — significantly above the healthy 30-day threshold.",
-                })
-
-            # Negative Working Capital
             if wc < 0:
                 anomalies.append({
-                    "type": "Negative Working Capital",
-                    "severity": "High",
-                    "bu": bu_id,
-                    "date": date, 
-                    "detail": f"Working capital turned negative (${wc/1000:.0f}k) in {bu_id}. Payables now exceed Receivables + Inventory.",
+                    "type": "Liquidity Risk",
+                    "severity": "Critical",
+                    "bu": r.get("BU_ID", bu_name),
+                    "date": r.get("Date"),
+                    "detail": "Negative working capital detected (Receivables < Payables)."
                 })
-
-            # Revenue missed forecast significantly (>10% negative variance)
-            if var_amt < 0 and abs(var_amt) > 0:
-                fc = float(r.get("Forecast_Revenue", 0) or 1)
-                miss_pct = abs(var_amt) / fc * 100
-                if miss_pct > 10:
-                    # Include both % and absolute $ with the forecast base so CFO can verify
-                    anomalies.append({
-                        "type": "Revenue Missed Forecast",
-                        "severity": "Medium",
-                        "bu": bu_id,
-                        "date": date,
-                        "detail": (
-                            f"Revenue in {bu_id} missed forecast by {miss_pct:.1f}% "
-                            f"(${abs(var_amt)/1000:.0f}k shortfall on ${fc/1000:.0f}k base) on {date}."
-                        ),
-                })
-
-        # Deduplicate by type+bu (keep most recent)
-        seen = set()
-        unique_anomalies = []
-        for a in anomalies:
-            key = (a["type"], a["bu"])
-            if key not in seen:
-                seen.add(key)
-                unique_anomalies.append(a)
 
         return {
             "bu": bu_name,
-            "total_anomalies": len(unique_anomalies),
-            "anomalies": unique_anomalies,
+            "total_anomalies": len(anomalies),
+            "anomalies": anomalies
         }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
     except HTTPException:
         raise
     except Exception as e:

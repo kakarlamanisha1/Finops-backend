@@ -14,8 +14,14 @@ from dotenv import load_dotenv
 load_dotenv()
 
 # Absolute database path for SQLite (deprecated but kept for migration)
+import threading
+from typing import List, Dict, Any
+
+# Absolute database path
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-DB_PATH = os.path.join(BASE_DIR, "data", "finops.db")
+DB_PATH = os.path.join(BASE_DIR, "data", "finops_v3.db") # V3 for clean start
+
+_init_lock = threading.Lock()
 
 # ─── Encryption Setup ────────────────────────────────────────────────────────
 MASTER_KEY = os.getenv("FINOPS_MASTER_KEY")
@@ -47,6 +53,7 @@ RAW_COLUMNS = [
     "Credit_Sales", "Credit_Purchases",
 ]
 
+# ─── Master Insights Table Columns ───────────────────────────────────────────
 INSIGHTS_COLUMNS = [
     "Date", "BU_ID", "Processing_Status",
     "Net_Revenue", "Target_Revenue", "Forecast_Revenue",
@@ -93,54 +100,38 @@ def _safe_table_name(bu_name: str) -> str:
     return safe
 
 class DatabaseManager:
+    _instance = None
+
+    def __new__(cls):
+        if cls._instance is None:
+            with _init_lock:
+                if cls._instance is None:
+                    cls._instance = super(DatabaseManager, cls).__new__(cls)
+                    cls._instance._initialized = False
+        return cls._instance
+
     def __init__(self):
         self.use_postgres = os.getenv("POSTGRES_HOST") is not None
         if not self.use_postgres:
             os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+        if getattr(self, '_initialized', False): return
+        os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
         self._init_db()
+        self._initialized = True
 
     def _conn(self):
-        if self.use_postgres:
-            return psycopg2.connect(
-                host=os.getenv("POSTGRES_HOST"),
-                database=os.getenv("POSTGRES_DB", "finops"),
-                user=os.getenv("POSTGRES_USER", "admin"),
-                password=os.getenv("POSTGRES_PASSWORD", "password123"),
-                port=os.getenv("POSTGRES_PORT", "5432")
-            )
-        else:
-            conn = sqlite3.connect(DB_PATH, timeout=20.0)
-            conn.row_factory = sqlite3.Row
-            return conn
+        conn = sqlite3.connect(DB_PATH, timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        return conn
 
     def _init_db(self):
-        if self.use_postgres:
-            with self._conn() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("""
-                        CREATE TABLE IF NOT EXISTS _bu_registry (
-                            bu_name      TEXT PRIMARY KEY,
-                            table_prefix TEXT NOT NULL,
-                            created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                            last_upload  TIMESTAMP,
-                            last_analyse TIMESTAMP,
-                            last_accuracy REAL,
-                            performance_metadata TEXT
-                        )
-                    """)
-                    cur.execute("""
-                        CREATE TABLE IF NOT EXISTS chat_history (
-                            id SERIAL PRIMARY KEY,
-                            session_id VARCHAR(255) NOT NULL,
-                            question TEXT NOT NULL,
-                            answer TEXT NOT NULL,
-                            timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                        )
-                    """)
-                    conn.commit()
-        else:
+        print(f" [DB] Initializing Core: {DB_PATH}")
+        try:
             with self._conn() as conn:
                 conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
+                
+                # 1. Primary Registry
                 conn.execute("""
                     CREATE TABLE IF NOT EXISTS _bu_registry (
                         bu_name      TEXT PRIMARY KEY,
@@ -152,21 +143,31 @@ class DatabaseManager:
                         performance_metadata TEXT
                     )
                 """)
+                
+                # 2. Email Extraction Queue
                 conn.execute("""
-                    CREATE TABLE IF NOT EXISTS chat_history (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        session_id TEXT NOT NULL,
-                        question TEXT NOT NULL,
-                        answer TEXT NOT NULL,
-                        timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    CREATE TABLE IF NOT EXISTS Email_data_Extracter (
+                        id              TEXT PRIMARY KEY,
+                        source_file     TEXT NOT NULL,
+                        source_type     TEXT NOT NULL,
+                        source_origin   TEXT NOT NULL DEFAULT 'upload',
+                        email_subject   TEXT,
+                        email_sender    TEXT,
+                        email_received  TEXT,
+                        bu_hint         TEXT,
+                        raw_payload     TEXT,
+                        record_count    INTEGER DEFAULT 0,
+                        status          TEXT NOT NULL DEFAULT 'PENDING',
+                        error_message   TEXT,
+                        staged_at       TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        processed_at    TIMESTAMP
                     )
                 """)
-                # Migration for V6 registry columns
-                try:
-                    conn.execute("ALTER TABLE _bu_registry ADD COLUMN last_accuracy REAL")
-                    conn.execute("ALTER TABLE _bu_registry ADD COLUMN performance_metadata TEXT")
-                except: pass
                 conn.commit()
+                print(" [DB] Core Tables Verified.")
+        except Exception as e:
+            print(f" [!] DB CRITICAL ERROR: {e}")
+            raise
         self._migrate()
 
     def _migrate_table(self, table_name: str):
@@ -221,8 +222,12 @@ class DatabaseManager:
                 conn.commit()
         
         self._create_structured_table(f"{prefix}_raw", RAW_COLUMNS, "Date, BU_ID")
-        self._create_structured_table(f"{prefix}_insights", INSIGHTS_COLUMNS, "Date, BU_ID")
-        self._create_structured_table(f"{prefix}_forecasts", INSIGHTS_COLUMNS, "Date, BU_ID")
+        
+        # Only create insights/forecasts for actual Business Units, not the General Inbox
+        if prefix != "finsight_general":
+            self._create_structured_table(f"{prefix}_insights", INSIGHTS_COLUMNS, "Date, BU_ID")
+            self._create_structured_table(f"{prefix}_forecasts", INSIGHTS_COLUMNS, "Date, BU_ID")
+        
         return prefix
 
     def _create_structured_table(self, table_name: str, cols: List[str], pk: str):
@@ -471,3 +476,46 @@ class DatabaseManager:
             with self._conn() as conn:
                 conn.execute("DELETE FROM chat_history WHERE session_id = ?", (session_id,))
                 conn.commit()
+        with self._conn() as conn:
+            rows = conn.execute("SELECT bu_name FROM _bu_registry ORDER BY bu_name").fetchall()
+            return [r[0] for r in rows]
+
+    def list_analysed_bus(self) -> List[str]:
+        with self._conn() as conn:
+            rows = conn.execute("SELECT bu_name FROM _bu_registry WHERE last_analyse IS NOT NULL ORDER BY bu_name").fetchall()
+            return [r[0] for r in rows]
+
+    def log_extraction(self, id, file_name, origin, subject, sender, records, status, error=None):
+        """Logs an ingestion event to the Email_data_Extracter table."""
+        with self._conn() as conn:
+            try:
+                conn.execute("""
+                    INSERT INTO Email_data_Extracter (
+                        id, source_file, source_type, source_origin, 
+                        email_subject, email_sender, record_count, status, error_message,
+                        raw_payload, staged_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', CURRENT_TIMESTAMP)
+                    ON CONFLICT(id) DO UPDATE SET
+                        status = excluded.status,
+                        record_count = excluded.record_count,
+                        error_message = excluded.error_message,
+                        processed_at = CURRENT_TIMESTAMP
+                """, (id, file_name, 'finance_doc', origin, subject, sender, records, status, error))
+                conn.commit()
+            except Exception as e:
+                print(f" [DB] Failed to log extraction: {e}")
+
+    def fetch_ingestion_logs(self) -> List[Dict]:
+        """Returns all file extractions and their status, newest first."""
+        with self._conn() as conn:
+            try:
+                rows = conn.execute("""
+                    SELECT source_file, email_subject, email_sender, email_received, 
+                           record_count, status, staged_at, processed_at, error_message
+                    FROM Email_data_Extracter 
+                    ORDER BY staged_at DESC
+                """).fetchall()
+                return [dict(r) for r in rows]
+            except Exception as e:
+                print(f" [DB] Error fetching logs: {e}")
+                return []

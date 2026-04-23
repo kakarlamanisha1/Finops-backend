@@ -8,6 +8,65 @@ from app.core.doc_processor import DocProcessor
 from app.core.pipeline import FinancialPipeline
 from app.database.db_manager import DatabaseManager
 import pandas as pd
+from datetime import datetime, timezone
+
+# ─── Global Sync Status (read by /sync-status API endpoint) ──────────────────
+sync_status = {
+    "status":       "Idle",          # "Idle" | "Checking" | "Processing" | "Synced" | "Error"
+    "last_checked": None,            # ISO timestamp
+    "last_synced":  None,            # ISO timestamp of last successful ingest
+    "last_file":    None,            # filename of last processed attachment
+    "bus_updated":  [],              # list of BUs updated in last run
+    "error":        None,            # last error message if any
+    "skipped":      None,            # last skipped email subject
+    "emails_processed": 0,           # total emails processed this session
+    "pipeline": [
+        {
+            "id": 1, "title": "Stage 1: Extraction", "desc": "Extracting emails and attachments",
+            "status": "Pending", "steps": [
+                {"label": "Email fetched successfully", "status": "Pending", "time": None},
+                {"label": "Attachments downloaded", "status": "Pending", "time": None},
+                {"label": "File validated", "status": "Pending", "time": None},
+            ]
+        },
+        {
+            "id": 2, "title": "Stage 2: Analysis", "desc": "Analyzing data and business units",
+            "status": "Pending", "steps": [
+                {"label": "Data ingested", "status": "Pending", "time": None},
+                {"label": "Processing business units", "status": "Pending", "time": None},
+                {"label": "Analysis in progress", "status": "Pending", "time": None},
+            ]
+        },
+        {
+            "id": 3, "title": "Stage 3: Sync", "desc": "Updating system and dashboard",
+            "status": "Pending", "steps": [
+                {"label": "Updating dashboard", "status": "Pending", "time": None},
+                {"label": "Pushing final status", "status": "Pending", "time": None},
+                {"label": "Sync completed", "status": "Pending", "time": None},
+            ]
+        }
+    ]
+}
+
+def update_pipeline_step(stage_idx, step_idx, status):
+    """Helper to update pipeline status in real-time."""
+    now = datetime.now().strftime("%I:%M:%S %p")
+    stage = sync_status["pipeline"][stage_idx]
+    step = stage["steps"][step_idx]
+    step["status"] = status
+    step["time"] = now if status in ["Completed", "In Progress"] else step.get("time")
+    
+    if any(s["status"] == "In Progress" for s in stage["steps"]): stage["status"] = "In Progress"
+    elif all(s["status"] == "Completed" for s in stage["steps"]): stage["status"] = "Completed"
+    elif any(s["status"] == "Completed" for s in stage["steps"]): stage["status"] = "In Progress"
+    else: stage["status"] = "Pending"
+
+def reset_pipeline():
+    """Resets pipeline to initial state."""
+    for stage in sync_status["pipeline"]:
+        stage["status"] = "Pending"
+        for step in stage["steps"]:
+            step["status"] = "Pending"; step["time"] = None
 
 # Load environment variables
 load_dotenv()
@@ -93,7 +152,16 @@ class GraphEmailMonitor:
                 response = requests.get(url, headers=headers)
                 if response.status_code != 200:
                     logger.error(f" [!] Graph API error: {response.text}")
-                    break
+
+                    # 🔥 SELF-HEALING: Delta token expired → restart full sync
+                    if "SyncStateNotFound" in response.text or "ResyncRequired" in response.text:
+                        logger.warning(" [Graph] Delta token expired. Deleting stale token and restarting full sync...")
+                        if os.path.exists(DELTA_FILE):
+                            os.remove(DELTA_FILE)
+                        url = f"{GRAPH_BASE_URL}/users/{self.user_email}/mailFolders/inbox/messages/delta"
+                        continue  # retry with fresh full sync URL
+
+                    break  # non-recoverable error
 
                 data = response.json()
                 batch = data.get("value", [])
@@ -113,17 +181,24 @@ class GraphEmailMonitor:
     # =========================
     def poll_and_process(self):
         """Main entry point for background polling."""
+        sync_status["status"] = "Checking"
         logger.info(" [Graph] Polling Microsoft 365 for new financial documents...")
         messages = self.get_delta_messages()
         
         logger.info(f" [Graph] Delta sync returned {len(messages)} total message(s).")
         
         if not messages:
+            sync_status["status"] = "Idle"
+            reset_pipeline()
             return
             
         # Filter for messages with attachments and log skipped ones
         work_list = []
         for m in messages:
+            reset_pipeline() # Ensure a fresh start for the matched email
+            # Stage 1, Step 1: Email fetched successfully
+            update_pipeline_step(0, 0, "Completed")
+            
             subject = m.get("subject", "No Subject")
             sender = m.get("from", {}).get("emailAddress", {}).get("address", "Unknown Sender")
             
@@ -135,6 +210,12 @@ class GraphEmailMonitor:
         if work_list:
             logger.info(f" [Graph] Found {len(work_list)} email(s) with attachments. Analyzing keywords...")
             self.download_attachments(work_list)
+            # Finish only after ALL work is done
+            sync_status["status"] = "Synced"
+            sync_status["last_checked"] = datetime.now(timezone.utc).isoformat()
+        else:
+            sync_status["status"] = "Idle"
+            sync_status["last_checked"] = datetime.now(timezone.utc).isoformat()
 
     # =========================
     # DOWNLOAD ATTACHMENTS
@@ -154,13 +235,18 @@ class GraphEmailMonitor:
                 "report", "invoice", "revenue", "profit", "bu", "zamil", "finops",
                 "budget", "forecast", "expense", "receipt", "ledger", "statement",
                 "balance", "cash flow", "ebitda", "target", "projection", "actuals",
-                "variance", "p&l", "payable", "receivable", "payroll", "tax", "finance"
+                "variance", "p&l", "payable", "receivable", "payroll", "tax", "finance",
+                "financial", "update", "data", "monthly", "weekly", "quarterly"
             ]
             if not any(kw in subject for kw in keywords):
                 logger.info(f"   [Skip] '{raw_subject}' from {sender} (Subject failed finance keyword filter)")
+                sync_status["skipped"] = raw_subject
                 continue
 
             logger.info(f"   [MATCH] Processing attachments from '{raw_subject}' (Sender: {sender})")
+            sync_status["status"] = "Processing"
+            # Stage 1, Step 2: Attachments downloaded
+            update_pipeline_step(0, 1, "In Progress")
 
             attachments_url = f"{GRAPH_BASE_URL}/users/{self.user_email}/messages/{message_id}/attachments"
             response = requests.get(attachments_url, headers=headers)
@@ -181,37 +267,81 @@ class GraphEmailMonitor:
                     with open(file_path, "wb") as f:
                         f.write(base64.b64decode(content_bytes))
 
+                    update_pipeline_step(0, 1, "Completed")
+
+                    # Stage 1, Step 3: File validated
+                    update_pipeline_step(0, 2, "Completed")
+
                     logger.info(f"     [+] Saved attachment: {file_name}")
 
                     # 🔥 TRIGGER INTELLIGENCE PIPELINE
-                    self._trigger_pipeline(file_path)
+                    self._trigger_pipeline(file_path, raw_subject, sender, message_id, safe_filename)
+                    
+                    # Stage 3, Step 2: Pushing final status
+                    update_pipeline_step(2, 1, "Completed")
+                    # Stage 3, Step 3: Sync completed
+                    update_pipeline_step(2, 2, "Completed")
+                    sync_status["last_synced"] = datetime.now(timezone.utc).isoformat()
+                    sync_status["last_file"] = file_name
 
     # =========================
     # INTELLIGENCE PIPELINE TRIGGER
     # =========================
-    def _trigger_pipeline(self, file_path):
-        """Cognitive Pipeline: Extraction -> Refinement -> Analysis"""
+    def _trigger_pipeline(self, file_path, subject=None, sender=None, message_id=None, stored_filename=None):
+        """
+        Two-Stage Cognitive Pipeline:
+          Stage 1 → Extract + store in Zamil_General_raw (inbox)
+          Stage 2 → Auto-route to {BU_Name}_raw + run Intelligence Engine
+        """
+        file_name = os.path.basename(file_path)
+        # Create a unique ID for this extraction (file-based)
+        extraction_id = f"graph_{message_id or 'manual'}_{file_name}"
+        
         try:
-            logger.info(f"     [+] Triggering Intelligence Pipeline for {os.path.basename(file_path)}")
-            
-            # Step 1: Multimodal Extraction
+            logger.info(f"     [+] Extracting: {file_name}")
+
+            # Log as Pending initially
+            self.db.log_extraction(extraction_id, stored_filename or file_name, "Graph API", subject, sender, 0, "PENDING")
+
+            # Step 1: Multimodal Extraction (Vision / OCR / Excel)
             extracted_data = self.processor.process(file_path)
             if not extracted_data:
-                logger.warning(f"     [!] Extraction failed for {file_path}")
+                logger.warning(f"     [!] Extraction yielded no data for {file_path}")
+                self.db.log_extraction(extraction_id, file_name, "Graph API", subject, sender, 0, "ERROR", "No data extracted")
                 return
 
-            # Step 2: Determine BU (Business Unit)
-            bu_name = self._guess_bu_from_filename(file_path)
+            logger.info(f"     [+] Extracted {len(extracted_data)} records. Running two-stage ingestion...")
+
+            # Step 2: Stage 1 → Zamil_General_raw  |  Stage 2 → {BU}_raw + Analysis
+            # Stage 2, Step 1: Data ingested
+            update_pipeline_step(1, 0, "In Progress")
             
-            # Step 3: Upsert into DB
-            self.db.upsert_raw(bu_name, extracted_data)
+            # Stage 3, Step 1: Updating dashboard
+            update_pipeline_step(2, 0, "In Progress")
             
-            # Step 4: Run Intelligence engine (XGBoost + Forensics)
-            self.pipeline.analyse_business(bu_name)
-            logger.info(f"     [+] BI Analysis Complete for BU: '{bu_name}'")
-            
+            result = self.pipeline.ingest_raw_records(extracted_data)
+            update_pipeline_step(1, 0, "Completed")
+            update_pipeline_step(2, 0, "Completed")
+
+            routed_bus = result.get("bus", [])
+            total = result.get("total", 0)
+
+            # Mark as completed in the logs
+            self.db.log_extraction(extraction_id, stored_filename or file_name, "Graph API", subject, sender, total, "COMPLETED")
+
+            if routed_bus:
+                # Stage 2, Step 2: Processing business units
+                update_pipeline_step(1, 1, "Completed")
+                # Stage 2, Step 3: Analysis in progress
+                update_pipeline_step(1, 2, "Completed")
+                logger.info(f"     [✓] Routed {total} records to BU tables: {routed_bus}")
+                sync_status["bus_updated"] = routed_bus
+            else:
+                logger.warning(f"     [!] Data staged in Zamil_General_raw but no BU_Name detected for routing.")
+
         except Exception as e:
             logger.error(f"     [!] Pipeline Trigger Error: {str(e)}")
+            self.db.log_extraction(extraction_id, stored_filename or file_name, "Graph API", subject, sender, 0, "ERROR", str(e))
 
     def _guess_bu_from_filename(self, filename):
         """Simple heuristic to guess BU from filename or context."""

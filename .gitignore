@@ -28,3 +28,9 @@ data/uploads/*
 # OS noise
 .DS_Store
 Thumbs.db
+
+# Project Noise
+delta_link.txt
+scratch/
+scripts/cleanup_stale_rows.py
+node_modules/

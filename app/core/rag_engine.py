@@ -310,10 +310,41 @@ SQL RULES:
             metrics["total_latency_ms"] = int((time.time() - start_time_total) * 1000)
             metrics["confidence_score"] = 0.0
             return {
-                "answer": f"Issue: {str(e)}", 
-                "error": True,
-                "metrics": metrics
+                "answer": f"I encountered an issue processing your request: {str(e)}",
+                "thought_steps": thought_steps,
+                "error": True
             }
+
+    # ─── Session History ──────────────────────────────────────────────────────
+
+    def _append_history(self, session_id: str, question: str, answer: str):
+        """Stores the latest Q&A pair in session memory (capped at max_history)."""
+        if session_id not in self._history:
+            self._history[session_id] = []
+        self._history[session_id].append({"q": question, "a": answer})
+        # Keep only the last N exchanges
+        self._history[session_id] = self._history[session_id][-self._max_history:]
+
+    def _format_history(self, history: List[Dict[str, str]], max_turns: int = 2) -> str:
+        """Formats last N history turns into a compact block for the LLM prompt."""
+        if not history:
+            return "None."
+        # Only use the most recent turns to avoid token overflow
+        recent = history[-max_turns:]
+        lines = []
+        for i, turn in enumerate(recent, 1):
+            q = turn['q'][:150] + '...' if len(turn['q']) > 150 else turn['q']
+            a = turn['a'][:200] + '...' if len(turn['a']) > 200 else turn['a']
+            lines.append(f"Q{i}: {q}")
+            lines.append(f"A{i}: {a}")
+        return "\n".join(lines)
+
+    def clear_session(self, session_id: str):
+        """Clears chat history for a session."""
+        self._history.pop(session_id, None)
+        print(f" [RAG] Session '{session_id}' cleared.")
+
+    # ─── SQL Generation ───────────────────────────────────────────────────────
 
     def _generate_sql(self, question: str, history: List[Dict]) -> str:
         schema = self._get_schema_context()

@@ -274,6 +274,9 @@ class XGBoostForecaster:
                 "Inventory":      round(proj_inventory, 2),
                 "Cash_Inflow":    round(proj_inflow, 2),
                 "Cash_Outflow":   round(proj_outflow, 2),
+                "Net_Cash_Flow":  round(proj_inflow - proj_outflow, 2),
+                "EBITDA":         round(pred_revenue - proj_cogs - proj_opex, 2),
+                "Net_Profit":     round(pred_revenue - proj_cogs - proj_opex - float(last_row.get("Travel_Exp", 0)), 2),
                 "Forecast_Accuracy": None, # [CFO Correction] Don't fake future accuracy
                 "AI_Summary": (
                     f"AI Projection T+{h}: ${_f(pred_revenue, 0):,.0f} "

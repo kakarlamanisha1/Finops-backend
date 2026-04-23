@@ -16,19 +16,25 @@ class FinancialPipeline:
         self.processor = DocProcessor()
         # Elite Adaptive Schema: Enterprise Variations for Golden Schema Mapping
         self.adaptive_schema = {
-            'Date': ['date', 'invoice date', 'period', 'month', 'transaction date', 'billing date', 'as of', 'day'],
-            'BU_ID': ['bu id', 'dept id', 'store code', 'branch code', 'unit id', 'division code'],
-            'BU_Name': ['bu', 'business unit', 'department', 'dept', 'branch', 'store', 'entity', 'division', 'unit name'],
-            'Net_Revenue': ['revenue', 'total sales', 'total amount', 'invoice amount', 'gross income', 'net sales', 'total'],
-            'Target_Revenue': ['target', 'budget', 'planned revenue', 'expected sales', 'forecast revenue', 'goal'],
-            'COGS': ['cogs', 'cost of goods', 'materials', 'direct cost', 'production cost'],
-            'OpEx': ['opex', 'operating expense', 'expenses', 'amount payable', 'billed', 'costs', 'administrative', 'admin', 'mktg'],
-            'Travel_Exp': ['travel', 't&e', 'entertainment', 'flights', 'hotels', 'lodging', 'meals'],
-            'Receivables': ['receivables', 'ar', 'accounts receivable', 'unpaid', 'due amount'],
-            'Payables': ['payables', 'ap', 'accounts payable', 'owed', 'balance due'],
-            'Inventory': ['inventory', 'stock', 'goods', 'raw materials'],
-            'Cash_Inflow': ['inflow', 'received', 'cash in', 'payments collected', 'collections'],
-            'Cash_Outflow': ['outflow', 'paid', 'cash out', 'disbursements', 'payments made']
+            'Date': ['date', 'invoice date', 'period', 'month', 'transaction date', 'billing date'],
+            'BU_ID': ['bu id', 'dept id', 'store code', 'branch code'], # MUST be above BU_Name to prevent 'bu' matching first
+            'BU_Name': ['bu', 'business unit', 'department', 'dept', 'branch', 'store', 'entity'],
+            
+            # Specialized fields MUST come before General fields (Net_Revenue / OpEx)
+            'Target_Revenue': ['target', 'budget', 'planned revenue', 'expected sales', 'forecast', 'revenue target', 'target revenue', 'sales target'],
+            'Travel_Exp': ['travel', 't&e', 'entertainment', 'flights', 'hotels'],
+            'Fixed_Cost': ['fixed cost', 'rent', 'salary', 'insurance'],
+            'Variable_Cost': ['variable cost', 'commission', 'utilities'],
+            
+            'Net_Revenue': ['revenue', 'total sales', 'invoice amount', 'gross income', 'total payable', 'net sales', 'amount', 'total'],
+            'COGS': ['cogs', 'cost of goods', 'materials', 'direct cost'],
+            'OpEx': ['opex', 'operating expense', 'expenses', 'amount payable', 'billed', 'costs', 'administrative'],
+            
+            'Receivables': ['receivables', 'ar', 'accounts receivable', 'unpaid', 'due'],
+            'Payables': ['payables', 'ap', 'accounts payable', 'owed'],
+            'Inventory': ['inventory', 'stock', 'goods'],
+            'Cash_Inflow': ['inflow', 'received', 'cash in', 'payments collected'],
+            'Cash_Outflow': ['outflow', 'paid', 'cash out', 'disbursements']
         }
 
     def _parse_unstructured_text(self, text: str, source_file: str = "") -> dict:
@@ -62,9 +68,14 @@ class FinancialPipeline:
                         rec[field] = float(m.group(1).replace(',', ''))
                     except: pass
 
-        # 3. BU Detection
-        bu_match = re.search(r'(?i)(?:BU|Business Unit|Entity|Branch|Dept)[:\s]+([A-Za-z0-9_ -]+)', text)
-        rec['BU_Name'] = bu_match.group(1).strip() if bu_match else 'Zamil_General'
+        # ── 3. BU / Entity Detection ─────────────────────────────────────────
+        bu_match = re.search(
+            r'(?:Department|Business Unit|BU|Entity|Branch|Store)[:\s]+([A-Za-z0-9_ -]+)',
+            text, re.IGNORECASE
+        )
+        rec['BU_Name'] = bu_match.group(1).strip() if bu_match else 'FinSight_General'
+
+        # ── 4. Source metadata ────────────────────────────────────────────────
         rec['_source_file'] = source_file
         return rec
 
@@ -80,16 +91,13 @@ class FinancialPipeline:
             for target, synonyms in self.adaptive_schema.items():
                 if clean_col == target.lower() or any(clean_col == syn for syn in synonyms):
                     mapping[raw_col] = target
+                    print(f" [ETL] Matched: '{raw_col}' → {target}")
                     matched = True
                     break
-            
-            # Fuzzy Substring Match Second
-            if not matched:
-                for target, synonyms in self.adaptive_schema.items():
-                    if any(syn in clean_col for syn in synonyms):
-                        mapping[raw_col] = target
-                        matched = True
-                        break
+            # If no match but it already perfectly matches our schema by name
+            if not matched and raw_col in self.adaptive_schema.keys():
+                mapping[raw_col] = raw_col
+                print(f" [ETL] Direct Match: '{raw_col}'")
         return mapping
 
     def refine_data(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -164,14 +172,94 @@ class FinancialPipeline:
         updated_bus = []
         for bu_name, group_df in df.groupby('BU_Name'):
             bu_name = str(bu_name).strip()
-            if bu_name.lower() in ('nan', 'global_ingestion', '0'): bu_name = 'Zamil_General'
-            
+            if not bu_name or bu_name.lower() in ('nan', 'global_ingestion', '0'):
+                bu_name = 'FinSight_General'
+
             records = group_df.to_dict(orient='records')
             db.upsert_raw(bu_name, records)
             total += len(records)
             updated_bus.append(bu_name)
 
         return {"total": total, "bus": list(set(updated_bus))}
+
+    # ─── Email Two-Stage Ingestion ────────────────────────────────────────────
+
+    def ingest_raw_records(self, raw_data: list) -> dict:
+        """
+        STAGE 1 (Email Entry Point):
+        Accepts raw extracted records (from DocProcessor), stores them ALL
+        in Zamil_General_raw first, then auto-routes to per-BU tables.
+        """
+        if not raw_data:
+            return {"total": 0, "bus": []}
+
+        # Step A: Build structured DataFrame
+        structured = []
+        for rec in raw_data:
+            raw_text = rec.get('Raw_PDF_Text') or rec.get('Raw_OCR_Text')
+            if raw_text:
+                parsed = self._parse_unstructured_text(raw_text, rec.get('_source_file', ''))
+                if parsed.get('Net_Revenue') or parsed.get('COGS') or parsed.get('OpEx'):
+                    structured.append(parsed)
+            else:
+                structured.append(rec)
+
+        if not structured:
+            return {"total": 0, "bus": []}
+
+        df = pd.DataFrame(structured)
+        df = self.refine_data(df)
+
+        # Step B: ALWAYS dump everything into Zamil_General first (inbox/staging table)
+        all_records = df.to_dict(orient='records')
+        print(f" [Email] Staging {len(all_records)} records into 'FinSight_General_raw' (inbox)...")
+        db.upsert_raw('FinSight_General', all_records)
+
+        # Step C: Route to per-BU tables
+        return self.route_from_general(df)
+
+    def route_from_general(self, df: pd.DataFrame = None) -> dict:
+        """
+        STAGE 2 (Auto-Router):
+        Reads Zamil_General_raw (or an existing DataFrame), groups by BU_Name,
+        and routes each group to its correct {bu_name}_raw table.
+        Then triggers Intelligence Engine analysis per BU.
+        """
+        if df is None:
+            # Pull directly from the general inbox table
+            raw = db.fetch_raw('FinSight_General')
+            if not raw:
+                print(" [Router] Zamil_General_raw is empty — nothing to route.")
+                return {"total": 0, "bus": []}
+            df = pd.DataFrame(raw)
+
+        total = 0
+        updated_bus = []
+
+        for bu_name, group_df in df.groupby('BU_Name'):
+            bu_name = str(bu_name).strip()
+            # Skip generic placeholder rows — they live in General only
+            if not bu_name or bu_name.lower() in ('nan', 'global_ingestion', 'finsight_general', '0'):
+                continue
+
+            records = group_df.to_dict(orient='records')
+            print(f" [Router] BU='{bu_name}' → Routing {len(records)} records to '{bu_name}_raw'...")
+            db.upsert_raw(bu_name, records)
+            total += len(records)
+            updated_bus.append(bu_name)
+
+        # Run Intelligence analysis for every BU that received data
+        for bu in set(updated_bus):
+            try:
+                print(f" [Router] Triggering analysis for '{bu}'...")
+                self.analyse_business(bu)
+            except Exception as e:
+                print(f" [Router] ⚠ Analysis failed for '{bu}': {e}")
+
+        print(f" [Router] ✓ Routing complete. {total} records → {list(set(updated_bus))}")
+        return {"total": total, "bus": list(set(updated_bus))}
+
+    # ─── Analyse ─────────────────────────────────────────────────────────────
 
     def analyse_business(self, bu_name: str) -> int:
         raw_data = db.fetch_raw(bu_name)
@@ -180,4 +268,16 @@ class FinancialPipeline:
         engine.process_insights(pd.DataFrame(raw_data))
         return len(raw_data)
 
-    def list_available_bus(self) -> list: return db.list_bus()
+        return len(df)
+
+    # ─── List ─────────────────────────────────────────────────────────────────
+
+    def list_available_bus(self) -> list:
+        """Lists all BUs that have raw data (can be analysed). Excludes internal units."""
+        all_bus = db.list_bus()
+        return [bu for bu in all_bus if bu.lower() not in ('finsight_general', 'global_ingestion')]
+
+    def list_analysed_bus(self) -> list:
+        """Lists all BUs that have completed insights. Excludes internal units."""
+        all_bus = db.list_analysed_bus()
+        return [bu for bu in all_bus if bu.lower() not in ('finsight_general', 'global_ingestion')]
