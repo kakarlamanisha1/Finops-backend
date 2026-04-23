@@ -46,7 +46,9 @@ class RagEngine:
         try:
             with sqlite3.connect(DB_PATH) as conn:
                 rows = conn.execute(
-                    "SELECT bu_name, table_prefix FROM _bu_registry ORDER BY bu_name"
+                    "SELECT bu_name, table_prefix FROM _bu_registry "
+                    "WHERE LOWER(table_prefix) NOT IN ('zamil_general', 'finsight_general', 'global_ingestion') "
+                    "ORDER BY bu_name"
                 ).fetchall()
                 bu_map = {r[0]: r[1] for r in rows}
         except Exception:
@@ -195,6 +197,8 @@ RULE: multi-BU → UNION ALL template | single BU → query its table directly
                 })
 
             # ── Step 4: Interpret
+            import time
+            time.sleep(1.5)  # Small buffer to prevent burst-throttling on Bedrock
             thought_steps.append({
                 "step": 4,
                 "title": "Generating CFO Insight",
@@ -224,13 +228,21 @@ RULE: multi-BU → UNION ALL template | single BU → query its table directly
             }
 
         except Exception as e:
+            error_msg = str(e)
+            user_friendly_msg = "I encountered an issue processing your request. Please try again in a moment."
+            
+            if "ThrottlingException" in error_msg:
+                user_friendly_msg = "I'm currently handling a high volume of requests. Please wait about 30 seconds and try your question again!"
+            elif "Connection" in error_msg or "timeout" in error_msg.lower():
+                user_friendly_msg = "I'm having trouble reaching the AI service. Please check your internet connection or try again shortly."
+
             thought_steps.append({
                 "step": 99,
-                "title": "Error",
-                "detail": str(e)
+                "title": "Service Alert",
+                "detail": error_msg
             })
             return {
-                "answer": f"I encountered an issue processing your request: {str(e)}",
+                "answer": user_friendly_msg,
                 "thought_steps": thought_steps,
                 "error": True
             }
@@ -288,23 +300,36 @@ STRICT RULES:
 4. Return ONLY the raw SQL. No backticks, no markdown, no explanation.
 5. Always ORDER BY Date DESC unless the question implies otherwise.
 6. Use LIMIT 20 unless asking for totals or rankings.
-7. If the question is conversational, definitional or does not require a database query, return EXACTLY the single word: NO_SQL
+7. Avoid using aggregate functions (MAX, MIN, AVG) directly in WHERE clauses (e.g., WHERE revenue = MAX(revenue) is invalid). Instead, use subqueries or ORDER BY with LIMIT 1.
+8. If the question is conversational, definitional or does not require a database query, return EXACTLY the single word: NO_SQL
 <|eot_id|><|start_header_id|>user<|end_header_id|>
 
 Current Question: {question}
 <|eot_id|><|start_header_id|>assistant<|end_header_id|>"""
 
-        response = self.bedrock.invoke_model(
-            modelId=self.model_id,
-            body=json.dumps({
-                "prompt": prompt,
-                "max_gen_len": 512,
-                "temperature": 0.05,
-                "top_p": 0.9
-            })
-        )
-        body = json.loads(response.get('body').read())
-        return body['generation'].strip()
+        import time
+        max_retries = 5
+        for attempt in range(max_retries):
+            try:
+                response = self.bedrock.invoke_model(
+                    modelId=self.model_id,
+                    body=json.dumps({
+                        "prompt": prompt,
+                        "max_gen_len": 512,
+                        "temperature": 0.05,
+                        "top_p": 0.9
+                    })
+                )
+                body = json.loads(response.get('body').read())
+                return body['generation'].strip()
+            except Exception as e:
+                err_str = str(e)
+                if ("Throttling" in err_str or "LimitExceeded" in err_str) and attempt < max_retries - 1:
+                    wait_time = (attempt + 1) * 3  # 3s, 6s, 9s, 12s...
+                    print(f" [RAG] Throttled (SQL). Retrying in {wait_time}s... ({attempt+1}/{max_retries})")
+                    time.sleep(wait_time)
+                    continue
+                raise e
 
     # ─── SQL Execution ────────────────────────────────────────────────────────
 
@@ -384,17 +409,81 @@ RESPONSE GUIDELINES:
 Provide the executive summary:
 <|eot_id|><|start_header_id|>assistant<|end_header_id|>"""
 
-        response = self.bedrock.invoke_model(
-            modelId=self.model_id,
-            body=json.dumps({
-                "prompt": prompt,
-                "max_gen_len": 300,
-                "temperature": 0.2,
-                "top_p": 0.9
-            })
-        )
-        body = json.loads(response.get('body').read())
-        return body['generation'].strip()
+        import time
+        max_retries = 5
+        for attempt in range(max_retries):
+            try:
+                response = self.bedrock.invoke_model(
+                    modelId=self.model_id,
+                    body=json.dumps({
+                        "prompt": prompt,
+                        "max_gen_len": 300,
+                        "temperature": 0.2,
+                        "top_p": 0.9
+                    })
+                )
+                body = json.loads(response.get('body').read())
+                return body['generation'].strip()
+            except Exception as e:
+                err_str = str(e)
+                if ("Throttling" in err_str or "LimitExceeded" in err_str) and attempt < max_retries - 1:
+                    wait_time = (attempt + 1) * 3
+                    print(f" [RAG] Throttled (Summary). Retrying in {wait_time}s... ({attempt+1}/{max_retries})")
+                    time.sleep(wait_time)
+                    continue
+                raise e
+
+    # ─── Dashboard Summarization (Live LLM) ───────────────────────────────────
+    
+    def summarize_dashboard(self, kpi_data: List[Dict[str, Any]], bu_name: str, mode: str) -> str:
+        """
+        Generates a live natural-language executive summary for the dashboard.
+        Uses the top KPI cards to build context for Llama 3.
+        """
+        # Extract core metrics for the prompt
+        metrics = []
+        for card in kpi_data:
+            title = card.get('title', 'Metric')
+            val = card.get('value', '0')
+            trend = card.get('trendText', '')
+            metrics.append(f"- {title}: {val} ({trend})")
+        
+        metrics_str = "\n".join(metrics)
+        
+        prompt = f"""<|begin_of_text|><|start_header_id|>system<|end_header_id|>
+You are a high-level Financial Strategist. 
+Generate a dynamic, professional executive summary for {bu_name} ({mode} data).
+
+STRICT RULES:
+1. DO NOT include any introductory filler (e.g., "Here is a summary").
+2. JUMP DIRECTLY into the most important financial insight.
+3. USE THE METRICS EXACTLY AS PROVIDED. Every dollar value already has its suffix (K for Thousands, M for Millions). 
+   NEVER add your own "K" or "M" at the end of a value if it already has one.
+4. VARY YOUR SENTENCE STRUCTURE. Use professional, active language.
+5. Keep it to 2-3 impact-driven sentences.
+<|eot_id|><|start_header_id|>user<|end_header_id|>
+
+METRICS FOR ANALYSIS (Currency already formatted):
+{metrics_str}
+
+EXECUTIVE INSIGHT:
+<|eot_id|><|start_header_id|>assistant<|end_header_id|>"""
+
+        try:
+            response = self.bedrock.invoke_model(
+                modelId=self.model_id,
+                body=json.dumps({
+                    "prompt": prompt,
+                    "max_gen_len": 250,
+                    "temperature": 0.7,
+                    "top_p": 0.95
+                })
+            )
+            body = json.loads(response.get('body').read())
+            return body['generation'].strip()
+        except Exception as e:
+            print(f" [RAG] Dashboard summary failed: {e}")
+            return "Unable to generate AI summary at this time. Please check your data or try again later."
 
     # ─── Visualization Heuristic ──────────────────────────────────────────────
 
