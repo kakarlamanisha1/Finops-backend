@@ -57,9 +57,10 @@ class VisionEngine:
             2. If it's a CHART/GRAPH: Estimate the data points (X-axis labels, Y-axis values) with high precision.
             3. Normalize all dates to YYYY-MM-DD format.
             4. Normalize all currencies to absolute float numbers (e.g. "SAR 5,400.00" -> 5400.0).
-            5. Map fields to: Date, BU_Name, Net_Revenue, OpEx, COGS, Target_Revenue, Receivables, Payables, Inventory.
-            6. Map 'Total Profit' or 'EBITDA' if found.
-            7. If multiple months or BUs are visible, create one object per row/record.
+            5. Map fields to: Date, BU_ID, BU_Name, Net_Revenue, OpEx, COGS, Target_Revenue, Receivables, Payables, Inventory.
+            6. ALWAYS extract a BU_ID or Department ID if visible (e.g., 'Branch 01', 'Store Code 101'). If not found, use 'Global_01'.
+            7. Map 'Total Profit' or 'EBITDA' if found.
+            8. If multiple months or BUs are visible, create one object per row/record.
             
             Return ONLY a valid JSON array. No text, no markdown, no triple backticks.
             """

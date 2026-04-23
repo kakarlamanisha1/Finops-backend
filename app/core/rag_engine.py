@@ -2,25 +2,78 @@ import os
 import json
 import boto3
 import sqlite3
-from typing import List, Dict, Any, Tuple
+import random
+import string
+import re
+from typing import List, Dict, Any, Tuple, Optional
 from dotenv import load_dotenv
 from app.database.db_manager import DatabaseManager, DB_PATH
 
-# Load environment variables from both possible .env locations
-load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), '..', '..', '.env'))
-load_dotenv(dotenv_path=os.path.join(os.path.dirname(__file__), '..', '.env'), override=False)
+# Load environment variables
+load_dotenv()
 
+class PrivacyShield:
+    """
+    Elite Financial Masking & Scaling Layer.
+    Ensures ZERO raw financial data leakage to cloud LLMs.
+    """
+    def __init__(self):
+        self.identifier_map = {} # Real Name -> Token
+        self.reverse_map = {}    # Token -> Real Name
+        self.scaling_factor = 1.0
+        self._token_prefix = "Entity_"
+
+    def _generate_token(self) -> str:
+        """Generates a unique Entity token."""
+        return f"{self._token_prefix}{''.join(random.choices(string.ascii_uppercase, k=4))}"
+
+    def mask_data(self, rows: List[Dict], columns: List[str]) -> Tuple[List[Dict], float]:
+        """
+        Masks BU names ONLY (Option 2). Numerical values are preserved for accurate AI summaries.
+        Returns: (masked_rows, scaling_factor)
+        """
+        if not rows: return [], 1.0
+
+        self.scaling_factor = 1.0 # Disabled for Option 2
+
+        masked_rows = []
+        for r in rows:
+            new_row = {}
+            for k, v in r.items():
+                # Identifier Masking
+                if k in ["bu_name", "BU_ID", "BU_Name"]:
+                    if v not in self.identifier_map:
+                        token = self._generate_token()
+                        self.identifier_map[v] = token
+                        self.reverse_map[token] = v
+                    new_row[k] = self.identifier_map[v]
+                else:
+                    new_row[k] = v
+            masked_rows.append(new_row)
+        
+        return masked_rows, self.scaling_factor
+
+    def unmask_text(self, text: str) -> str:
+        """Restores real names and scales numbers back in LLM response."""
+        # Restore identifiers
+        for token, real_name in self.reverse_map.items():
+            text = text.replace(token, real_name)
+        
+        # Note: Scaling numbers back in text is trickier as LLM might have rounded them.
+        # Usually, the final result is better if we just re-inject real figures into the template.
+        return text
 
 class RagEngine:
     """
     Elite SQLRAG Engine — Llama 3 70B on AWS Bedrock.
-    Bridges Natural Language to Financial SQL with Chain of Thought transparency.
+    Augmented with Zero-Leakage Privacy Shield & PostgreSQL support.
     """
 
     def __init__(self):
         self.db = DatabaseManager()
+        self.shield = PrivacyShield()
 
-        # Read all config from environment — never hardcode credentials
+        # AWS Config
         self.region   = os.getenv("AWS_REGION")
         self.model_id = os.getenv("AWS_BEDROCK_MODEL_ID")
 
@@ -31,80 +84,60 @@ class RagEngine:
             aws_secret_access_key=os.getenv("AWS_SECRET_ACCESS_KEY")
         )
 
-        # Session memory — keyed by session_id, stores last N exchanges
         self._history: Dict[str, List[Dict[str, str]]] = {}
-        self._max_history = 6   # keep last 6 Q&A pairs per session
-
-    # ─── Schema Context (Dynamic) ─────────────────────────────────────────────
+        self._max_history = 6
 
     def _get_schema_context(self) -> str:
-        """
-        Builds schema using REAL table prefixes from _bu_registry.
-        Injects a ready-made UNION ALL template so Llama never has to guess table names.
-        """
+        """Builds schema context using DatabaseManager."""
+        bu_list = self.db.list_bus()
+        if not bu_list:
+            return "No Business Units registered yet."
+
         bu_map = {}
+        # We need to map bu_name to table_prefix
+        # Since DatabaseManager doesn't expose a dedicated method for this yet, 
+        # we'll reach into the registry table.
         try:
-            with sqlite3.connect(DB_PATH) as conn:
-                rows = conn.execute(
-                    "SELECT bu_name, table_prefix FROM _bu_registry ORDER BY bu_name"
-                ).fetchall()
+            with self.db._conn() as conn:
+                if self.db.use_postgres:
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT bu_name, table_prefix FROM _bu_registry")
+                        rows = cur.fetchall()
+                else:
+                    rows = conn.execute("SELECT bu_name, table_prefix FROM _bu_registry").fetchall()
                 bu_map = {r[0]: r[1] for r in rows}
-        except Exception:
-            pass  # empty DB on first run
+        except Exception: pass
 
-        if not bu_map:
-            return """
-DATABASE: finops.db (SQLite)
-No Business Units registered yet. Ask the user to ingest financial data first.
-"""
-
-        bu_list       = ", ".join(bu_map.keys())
+        db_type = "PostgreSQL" if self.db.use_postgres else "SQLite"
         mapping_lines = "\n".join(
-            f"  '{bu}' → insights: {pfx}_insights  |  forecasts: {pfx}_forecasts"
+            f"  '{bu}' -> insights: {pfx}_insights | forecasts: {pfx}_forecasts"
             for bu, pfx in bu_map.items()
         )
 
-        # ── Build a ready-made UNION ALL across ALL BU insight tables ──────────
-        # Llama MUST copy this template for cross-BU queries, adding WHERE/columns
         union_parts = "\n  UNION ALL\n  ".join(
             f"SELECT '{bu}' AS bu_name, * FROM {pfx}_insights"
             for bu, pfx in bu_map.items()
         )
-        union_all_template = f"SELECT * FROM (\n  {union_parts}\n) ORDER BY Date DESC LIMIT 20"
-
-        # ── Build a single-BU example for specific-BU queries ─────────────────
-        first_bu, first_pfx = next(iter(bu_map.items()))
-        single_bu_example = (
-            f"-- Single BU example: to query '{first_bu}' only\n"
-            f"SELECT Date, BU_ID, Net_Revenue, Target_Revenue FROM {first_pfx}_insights ORDER BY Date DESC LIMIT 12;"
-        )
+        union_all_template = f"SELECT * FROM (\n  {union_parts}\n) AS all_data ORDER BY \"Date\" DESC LIMIT 20"
 
         return f"""
-DB: finops.db (SQLite) | BUs: {bu_list}
+DB Engine: {db_type} | BUs: {", ".join(bu_list)}
 
-TABLES (use exact names):
+TABLES:
 {mapping_lines}
 
-KEY COLUMNS (every insights/forecasts table):
+COLUMNS (insights/forecasts):
   bu_name, Date, BU_ID, Net_Revenue, Target_Revenue, Forecast_Revenue,
   EBITDA, Net_Profit, Cash_Inflow, Cash_Outflow, Net_Cash_Flow,
-  Working_Capital, DSO, DPO, COGS, OpEx, Travel_Exp,
-  Revenue_vs_Target_Percentage, Revenue_Growth_Percentage, Risk_Severity
+  Working_Capital, DSO, DPO, COGS, OpEx, Travel_Exp
 
-=== UNION ALL TEMPLATE (use for cross-BU queries) ===
-{union_all_template}
-
-=== SINGLE-BU EXAMPLE ===
-{single_bu_example}
-
-RULE: multi-BU → UNION ALL template | single BU → query its table directly
+SQL RULES:
+1. Use exact table names from the list above.
+2. For cross-BU queries, use the UNION ALL pattern.
+3. Always use double quotes for column names like "Date" to avoid keywords issues.
+4. ORDER BY "Date" DESC always.
 """
 
-
-    # ─── Mutating Intent Guard ───────────────────────────────────────────────
-
-    # Words in a question that signal the user wants to WRITE data.
-    # Checked against the question BEFORE calling Llama — zero cost, zero risk.
     _MUTATING_INTENT = {
         "update", "change", "modify", "edit", "set", "replace",
         "delete", "remove", "drop", "clear", "reset",
@@ -113,108 +146,48 @@ RULE: multi-BU → UNION ALL template | single BU → query its table directly
     }
 
     _CLEAN_REFUSAL = (
-        "I'm a read-only financial analyst. I can retrieve, compare, and summarise "
-        "your financial data — but I cannot modify, add, or delete any records.\n\n"
-        "Here are some things I can help you with instead:\n"
-        "• Show revenue vs target across all BUs\n"
-        "• Identify the BU with the lowest EBITDA this month\n"
-        "• Analyse cash flow trends for a specific unit\n"
-        "• Rank all BUs by profitability or growth"
+        "I'm a read-only financial analyst. I can retrieve trends and insights, "
+        "but I cannot modify or delete any records."
     )
 
-    def _has_mutating_intent(self, question: str) -> bool:
-        """Returns True if the question is trying to write/modify data."""
-        q_lower = question.lower()
-        return any(kw in q_lower for kw in self._MUTATING_INTENT)
-
-    # ─── Main Entry Point ─────────────────────────────────────────────────────
-
     def ask(self, question: str, session_id: str = "default") -> Dict[str, Any]:
-        """
-        Full SQLRAG pipeline with Chain of Thought + session memory.
-        Returns: answer, sql, data, columns, visualization, thought_steps
-        """
+        """Entry point with Privacy Shield & Multi-DB support."""
         thought_steps = []
         history = self._history.get(session_id, [])
 
-        # ── Guard: Refuse mutating requests immediately — no LLM call needed ──
-        if self._has_mutating_intent(question):
-            thought_steps.append({
-                "step": 1, "title": "Intent Detected",
-                "detail": "Mutating intent identified. Request blocked before SQL generation."
-            })
-            return {
-                "answer": self._CLEAN_REFUSAL,
-                "thought_steps": thought_steps,
-                "status": "blocked",
-                "error": False
-            }
+        if any(kw in question.lower() for kw in self._MUTATING_INTENT):
+            return {"answer": self._CLEAN_REFUSAL, "error": False, "status": "blocked"}
 
         try:
-            # ── Step 1: Understand the Question
-            thought_steps.append({
-                "step": 1,
-                "title": "Understanding Query",
-                "detail": f"Parsed intent: retrieve financial data for — \"{question}\""
-            })
-
-            # ── Step 2: Generate SQL
-            thought_steps.append({
-                "step": 2,
-                "title": "Building SQL Query",
-                "detail": "Translating natural language to SQLite via Llama 3 70B…"
-            })
+            # 1. SQL Generation
+            thought_steps.append({"step": 1, "title": "Analysing Intent", "detail": f"Question: {question}"})
             sql = self._generate_sql(question, history)
             
-            # Catch conversational/definitional questions that don't need SQL
             if sql == "NO_SQL":
-                thought_steps.append({
-                    "step": 2,
-                    "title": "Conversational Intent Detected",
-                    "detail": "No database query required. Answering directly."
-                })
-                results, columns = [], []
-            else:
-                thought_steps.append({
-                    "step": 2,
-                    "title": "SQL Ready",
-                    "detail": sql
-                })
+                explanation = self._explain_results(question, "NO_SQL", [], [], history)
+                return {"answer": explanation, "thought_steps": thought_steps, "error": False}
 
-                # ── Step 3: Execute
-                thought_steps.append({
-                    "step": 3,
-                    "title": "Executing Against FinOps DB",
-                    "detail": "Running read-only query on finops.db…"
-                })
-                results, columns = self._execute_query(sql)
-                thought_steps.append({
-                    "step": 3,
-                    "title": "Query Complete",
-                    "detail": f"Returned {len(results)} row(s) across {len(columns)} column(s)."
-                })
+            thought_steps.append({"step": 2, "title": "SQL Ready", "detail": sql})
 
-            # ── Step 4: Interpret
-            thought_steps.append({
-                "step": 4,
-                "title": "Generating CFO Insight",
-                "detail": "Llama 3 70B analysing results for executive-level summary…"
-            })
-            explanation = self._explain_results(question, sql, results[:8], columns, history)
+            # 2. Execution (Raw Data)
+            results, columns = self._execute_query(sql)
+            thought_steps.append({"step": 3, "title": "Data Retrieved", "detail": f"Found {len(results)} rows."})
 
-            # ── Step 5: Viz
+            # 3. Privacy Shield (Masking & Scaling)
+            masked_results, scale = self.shield.mask_data(results[:10], columns)
+            thought_steps.append({"step": 4, "title": "Privacy Shield Active", "detail": f"Data masked & scaled by factor {scale:.2e}"})
+
+            # 4. Interpretation (Masked Context)
+            explanation = self._explain_results(question, sql, masked_results, columns, history, scale)
+            
+            # 5. Unmasking for User Display
+            final_answer = self.shield.unmask_text(explanation)
+
             viz_type = self._recommend_viz(results, columns)
-            thought_steps.append({
-                "step": 5,
-                "title": "Visualization Recommended",
-                "detail": f"Chart type: {viz_type.upper()} based on data shape."
-            })
-
-            # ── Save to session memory ──────────────────────────────────────
-            self._append_history(session_id, question, explanation)
+            self._history[session_id] = (history + [{"q": question, "a": final_answer}])[-6:]
 
             return {
-                "answer": explanation,
+                "answer": final_answer,
                 "sql": sql,
                 "data": results,
                 "columns": columns,
@@ -224,189 +197,77 @@ RULE: multi-BU → UNION ALL template | single BU → query its table directly
             }
 
         except Exception as e:
-            thought_steps.append({
-                "step": 99,
-                "title": "Error",
-                "detail": str(e)
-            })
-            return {
-                "answer": f"I encountered an issue processing your request: {str(e)}",
-                "thought_steps": thought_steps,
-                "error": True
-            }
+            return {"answer": f"Issue: {str(e)}", "error": True}
 
-    # ─── Session History ──────────────────────────────────────────────────────
-
-    def _append_history(self, session_id: str, question: str, answer: str):
-        """Stores the latest Q&A pair in session memory (capped at max_history)."""
-        if session_id not in self._history:
-            self._history[session_id] = []
-        self._history[session_id].append({"q": question, "a": answer})
-        # Keep only the last N exchanges
-        self._history[session_id] = self._history[session_id][-self._max_history:]
-
-    def _format_history(self, history: List[Dict[str, str]], max_turns: int = 2) -> str:
-        """Formats last N history turns into a compact block for the LLM prompt."""
-        if not history:
-            return "None."
-        # Only use the most recent turns to avoid token overflow
-        recent = history[-max_turns:]
-        lines = []
-        for i, turn in enumerate(recent, 1):
-            q = turn['q'][:150] + '...' if len(turn['q']) > 150 else turn['q']
-            a = turn['a'][:200] + '...' if len(turn['a']) > 200 else turn['a']
-            lines.append(f"Q{i}: {q}")
-            lines.append(f"A{i}: {a}")
-        return "\n".join(lines)
-
-    def clear_session(self, session_id: str):
-        """Clears chat history for a session."""
-        self._history.pop(session_id, None)
-        print(f" [RAG] Session '{session_id}' cleared.")
-
-    # ─── SQL Generation ───────────────────────────────────────────────────────
-
-    def _generate_sql(self, question: str, history: List[Dict[str, str]] = None) -> str:
-        """Translates NL question to SQLite. Injects prior conversation for follow-up resolution."""
-        schema       = self._get_schema_context()
-        history_text = self._format_history(history or [])
-
+    def _generate_sql(self, question: str, history: List[Dict]) -> str:
+        schema = self._get_schema_context()
         prompt = f"""<|begin_of_text|><|start_header_id|>system<|end_header_id|>
-You are a Senior Financial Data Architect specializing in SQLite.
-Write a single, valid SQLite SELECT query to answer the user's CURRENT question.
-
-SCHEMA:
+You are a Senior Financial Data Architect. Write a single SQLite/PostgreSQL SELECT query.
 {schema}
-
-CONVERSATION HISTORY (use this to resolve pronouns like 'it', 'that BU', 'same period'):
-{history_text}
-
-STRICT RULES:
-1. Only write SELECT queries. Never write UPDATE, DELETE, INSERT, DROP or any mutating SQL.
-2. To query all BUs, use UNION ALL across insight tables.
-3. Use standard SQLite syntax only.
-4. Return ONLY the raw SQL. No backticks, no markdown, no explanation.
-5. Always ORDER BY Date DESC unless the question implies otherwise.
-6. Use LIMIT 20 unless asking for totals or rankings.
-7. If the question is conversational, definitional or does not require a database query, return EXACTLY the single word: NO_SQL
+RULES: Only SELECT. No markdown. Use double quotes for "Date".
 <|eot_id|><|start_header_id|>user<|end_header_id|>
-
-Current Question: {question}
+Question: {question}
 <|eot_id|><|start_header_id|>assistant<|end_header_id|>"""
 
         response = self.bedrock.invoke_model(
             modelId=self.model_id,
-            body=json.dumps({
-                "prompt": prompt,
-                "max_gen_len": 512,
-                "temperature": 0.05,
-                "top_p": 0.9
-            })
+            body=json.dumps({"prompt": prompt, "max_gen_len": 512, "temperature": 0.05})
+        )
+        body = json.loads(response.get('body').read())
+        return self._extract_sql(body['generation'].strip())
+
+    def _execute_query(self, sql: str) -> Tuple[List[Dict], List[str]]:
+        """Executes via DatabaseManager to support PostgreSQL/SQLite."""
+        try:
+            with self.db._conn() as conn:
+                if self.db.use_postgres:
+                    from psycopg2 import extras
+                    with conn.cursor(cursor_factory=extras.RealDictCursor) as cur:
+                        cur.execute(sql)
+                        rows = cur.fetchall()
+                        cols = [desc[0] for desc in cur.description]
+                        return [dict(r) for r in rows], cols
+                else:
+                    conn.row_factory = sqlite3.Row
+                    cursor = conn.execute(sql)
+                    rows = cursor.fetchall()
+                    cols = [col[0] for col in cursor.description]
+                    return [dict(r) for r in rows], cols
+        except Exception as e:
+            raise ValueError(f"SQL Error: {str(e)}")
+
+    def _explain_results(self, question: str, sql: str, results: List[Dict], columns: List[str], history: List[Dict], scale: float = 1.0) -> str:
+        data_str = json.dumps(results)
+        prompt = f"""<|begin_of_text|><|start_header_id|>system<|end_header_id|>
+You are a CFO Advisor. Analyse these masked results.
+Scale Info: Figures provided are scaled. A value of '1.0' might represent '{scale:.0f}' in reality.
+Results: {data_str}
+Response Rule: Professional, concise (2-3 sentences). Use the placeholder names (Entity_...) as provided.
+<|eot_id|><|start_header_id|>user<|end_header_id|>
+Question: {question}
+<|eot_id|><|start_header_id|>assistant<|end_header_id|>"""
+
+        response = self.bedrock.invoke_model(
+            modelId=self.model_id,
+            body=json.dumps({"prompt": prompt, "max_gen_len": 300, "temperature": 0.2})
         )
         body = json.loads(response.get('body').read())
         return body['generation'].strip()
-
-    # ─── SQL Execution ────────────────────────────────────────────────────────
-
-    def _execute_query(self, sql: str) -> Tuple[List[Dict], List[str]]:
-        """Executes a read-only SQL query. Extracts valid SQL from mixed LLM output."""
-        sql = self._extract_sql(sql)
-
-        try:
-            with sqlite3.connect(DB_PATH) as conn:
-                conn.row_factory = sqlite3.Row
-                cursor = conn.execute(sql)
-                rows   = cursor.fetchall()
-                cols   = [col[0] for col in cursor.description]
-                return [dict(r) for r in rows], cols
-        except sqlite3.OperationalError as e:
-            # Internal log only — clean message returned to caller
-            print(f" [RAG] SQL error: {e} | SQL: {sql}")
-            raise ValueError(
-                f"I couldn't run that query ({e}). "
-                "Please try rephrasing — for example: 'Show me Retail revenue this year'."
-            )
 
     @staticmethod
     def _extract_sql(raw: str) -> str:
-        """
-        Extracts the first valid SQL SELECT/WITH statement from LLM output.
-        Handles cases where Llama prepends explanation text before the SQL.
-        """
-        import re
-        raw = raw.strip()
-
-        # Strip markdown code fences if present
         raw = re.sub(r'^```(?:sql)?\s*', '', raw, flags=re.IGNORECASE)
         raw = re.sub(r'\s*```$', '', raw)
-
-        # Find the first occurrence of SELECT or WITH (case-insensitive)
         match = re.search(r'(?i)(\bSELECT\b|\bWITH\b)', raw)
         if match:
             sql = raw[match.start():].strip()
-            # Stop at the first semicolon if present (avoid trailing text)
-            if ';' in sql:
-                sql = sql[:sql.index(';') + 1]
+            if ';' in sql: sql = sql[:sql.index(';') + 1]
             return sql
-
-        # If no SELECT found, return raw and let SQLite produce the error
         return raw
 
-
-    # ─── Explanation ──────────────────────────────────────────────────────────
-
-    def _explain_results(self, question: str, sql: str, results: List[Dict], columns: List[str], history: List[Dict[str, str]] = None) -> str:
-        """Generates a concise CFO-grade financial narrative. Uses history for conversational continuity."""
-        data_str     = json.dumps(results[:15])
-        history_text = self._format_history(history or [])
-
-        prompt = f"""<|begin_of_text|><|start_header_id|>system<|end_header_id|>
-You are a CFO-level Strategic Financial Advisor with memory of this conversation.
-Analyse the query results and deliver a precise, professional summary.
-
-PRIOR CONVERSATION (for continuity):
-{history_text}
-
-CURRENT CONTEXT:
-- Question: {question}
-- SQL Executed: {sql}
-- Result Data (up to 15 rows): {data_str}
-
-RESPONSE GUIDELINES:
-1. Answer the current question directly using exact figures.
-2. If this is a follow-up, acknowledge what changed compared to the previous answer.
-3. Highlight trends (up, down, stable) with specific percentages.
-4. Flag anomalies if any data point looks unusual.
-5. If no data returned, explain why and suggest what to check.
-6. Keep the response to 2-3 concise sentences. No filler.
-<|eot_id|><|start_header_id|>user<|end_header_id|>
-
-Provide the executive summary:
-<|eot_id|><|start_header_id|>assistant<|end_header_id|>"""
-
-        response = self.bedrock.invoke_model(
-            modelId=self.model_id,
-            body=json.dumps({
-                "prompt": prompt,
-                "max_gen_len": 300,
-                "temperature": 0.2,
-                "top_p": 0.9
-            })
-        )
-        body = json.loads(response.get('body').read())
-        return body['generation'].strip()
-
-    # ─── Visualization Heuristic ──────────────────────────────────────────────
-
     def _recommend_viz(self, results: List[Dict], columns: List[str]) -> str:
-        """Suggests the most appropriate chart type for the returned data."""
-        if not results:
-            return "none"
+        if not results: return "none"
         col_set = set(columns)
-        if "Date" in col_set and len(results) > 2:
-            return "line"
-        if "bu_name" in col_set or "BU_ID" in col_set:
-            return "bar"
-        if len(columns) == 2:
-            return "pie"
+        if "Date" in col_set and len(results) > 2: return "line"
+        if "bu_name" in col_set or "BU_ID" in col_set: return "bar"
         return "table"

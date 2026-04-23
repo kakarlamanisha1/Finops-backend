@@ -3,13 +3,41 @@ import os
 import re
 import json
 import time
-from typing import List, Dict, Any
+import logging
+from typing import List, Dict, Any, Optional
+from cryptography.fernet import Fernet
+import psycopg2
+from psycopg2 import extras, sql
+from dotenv import load_dotenv
 
-# Absolute database path for the entire application (root data folder)
+# Load env in case it's not loaded yet
+load_dotenv()
+
+# Absolute database path for SQLite (deprecated but kept for migration)
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DB_PATH = os.path.join(BASE_DIR, "data", "finops.db")
 
-# ─── Raw table columns ───────────────────────────────────────────────────────
+# ─── Encryption Setup ────────────────────────────────────────────────────────
+MASTER_KEY = os.getenv("FINOPS_MASTER_KEY")
+if not MASTER_KEY:
+    # Fallback to a temporary key if none provided (not recommended for production)
+    logging.warning(" [!] FINOPS_MASTER_KEY not found in .env. Using insecure fallback.")
+    _cipher = Fernet(Fernet.generate_key())
+else:
+    _cipher = Fernet(MASTER_KEY.encode())
+
+def encrypt_val(val: Optional[str]) -> Optional[str]:
+    if val is None or not str(val).strip(): return val
+    return _cipher.encrypt(str(val).encode()).decode()
+
+def decrypt_val(val: Optional[str]) -> Optional[str]:
+    if val is None or not str(val).strip(): return val
+    try:
+        return _cipher.decrypt(str(val).encode()).decode()
+    except Exception:
+        return val # return as-is if decryption fails (likely not encrypted)
+
+# ─── Column Definitions ──────────────────────────────────────────────────────
 RAW_COLUMNS = [
     "Date", "BU_ID", "BU_Name",
     "Net_Revenue", "Target_Revenue", "Forecast_Revenue",
@@ -19,7 +47,6 @@ RAW_COLUMNS = [
     "Credit_Sales", "Credit_Purchases",
 ]
 
-# ─── Master Insights Table Columns (V6 - Elite Grade) ────────────────────────
 INSIGHTS_COLUMNS = [
     "Date", "BU_ID", "Processing_Status",
     "Net_Revenue", "Target_Revenue", "Forecast_Revenue",
@@ -40,7 +67,7 @@ INSIGHTS_COLUMNS = [
 ]
 
 COL_TYPES = {
-    "Date": "TEXT", "BU_ID": "TEXT", "Processing_Status": "TEXT",
+    "Date": "TEXT", "BU_ID": "TEXT", "BU_Name": "TEXT", "Processing_Status": "TEXT",
     "Forecast_Explanation": "TEXT", "Feature_Importance": "TEXT",
     "Liquidity_Status": "TEXT", "Risk_Severity": "TEXT",
     "Risk_Alert_Type": "TEXT", "Risk_Description": "TEXT",
@@ -48,56 +75,83 @@ COL_TYPES = {
     "Anomaly_Structural_Flag": "INTEGER DEFAULT 0"
 }
 
-# Text columns that should default to None/NULL (not 0)
 TEXT_COLS = {
-    "Date", "BU_ID", "Processing_Status", "Forecast_Explanation",
+    "Date", "BU_ID", "BU_Name", "Processing_Status", "Forecast_Explanation",
     "Feature_Importance", "Liquidity_Status", "Risk_Severity",
     "Risk_Alert_Type", "Risk_Description", "AI_Summary",
 }
-# Columns that should truly allow NULL numeric (not default 0)
+
 NULLABLE_NUMERIC_COLS = {
     "Forecast_Accuracy", "Data_Confidence_Score", "OCR_Confidence",
 }
 
+ENCRYPTED_COLS = {"BU_Name", "BU_ID"} # Sensitive identifiers
+
 def _safe_table_name(bu_name: str) -> str:
-    """Sanitize BU name into a safe SQLite table name prefix."""
+    """Sanitize BU name into a safe table name prefix."""
     safe = re.sub(r"[^a-zA-Z0-9_]", "_", bu_name.strip()).lower()
     return safe
 
 class DatabaseManager:
     def __init__(self):
-        os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+        self.use_postgres = os.getenv("POSTGRES_HOST") is not None
+        if not self.use_postgres:
+            os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
         self._init_db()
 
     def _conn(self):
-        conn = sqlite3.connect(DB_PATH, timeout=20.0)
-        conn.row_factory = sqlite3.Row
-        return conn
+        if self.use_postgres:
+            return psycopg2.connect(
+                host=os.getenv("POSTGRES_HOST"),
+                database=os.getenv("POSTGRES_DB", "finops"),
+                user=os.getenv("POSTGRES_USER", "admin"),
+                password=os.getenv("POSTGRES_PASSWORD", "password123"),
+                port=os.getenv("POSTGRES_PORT", "5432")
+            )
+        else:
+            conn = sqlite3.connect(DB_PATH, timeout=20.0)
+            conn.row_factory = sqlite3.Row
+            return conn
 
     def _init_db(self):
-        with self._conn() as conn:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS _bu_registry (
-                    bu_name      TEXT PRIMARY KEY,
-                    table_prefix TEXT NOT NULL,
-                    created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                    last_upload  TIMESTAMP,
-                    last_analyse TIMESTAMP,
-                    last_accuracy REAL,
-                    performance_metadata TEXT
-                )
-            """)
-            # Ensure V6 registry columns
-            try:
-                conn.execute("ALTER TABLE _bu_registry ADD COLUMN last_accuracy REAL")
-                conn.execute("ALTER TABLE _bu_registry ADD COLUMN performance_metadata TEXT")
-            except: pass
-            conn.commit()
+        if self.use_postgres:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("""
+                        CREATE TABLE IF NOT EXISTS _bu_registry (
+                            bu_name      TEXT PRIMARY KEY,
+                            table_prefix TEXT NOT NULL,
+                            created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                            last_upload  TIMESTAMP,
+                            last_analyse TIMESTAMP,
+                            last_accuracy REAL,
+                            performance_metadata TEXT
+                        )
+                    """)
+                    conn.commit()
+        else:
+            with self._conn() as conn:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS _bu_registry (
+                        bu_name      TEXT PRIMARY KEY,
+                        table_prefix TEXT NOT NULL,
+                        created_at   TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        last_upload  TIMESTAMP,
+                        last_analyse TIMESTAMP,
+                        last_accuracy REAL,
+                        performance_metadata TEXT
+                    )
+                """)
+                # Migration for V6 registry columns
+                try:
+                    conn.execute("ALTER TABLE _bu_registry ADD COLUMN last_accuracy REAL")
+                    conn.execute("ALTER TABLE _bu_registry ADD COLUMN performance_metadata TEXT")
+                except: pass
+                conn.commit()
         self._migrate()
 
     def _migrate_table(self, table_name: str):
-        """Self-healing migration for specific tables."""
         REQUIRED = [
             ("Anomaly_Structural_Flag", "INTEGER DEFAULT 0"),
             ("Forecast_Lower", "REAL DEFAULT 0.0"),
@@ -106,61 +160,123 @@ class DatabaseManager:
             ("Forecast_Explanation", "TEXT"),
             ("Feature_Importance", "TEXT"),
         ]
-        with self._conn() as conn:
-            try:
-                cursor = conn.execute(f"PRAGMA table_info(\"{table_name}\")")
-                existing = [c[1] for c in cursor.fetchall()]
-                for col, ctype in REQUIRED:
-                    if col not in existing:
-                        conn.execute(f"ALTER TABLE \"{table_name}\" ADD COLUMN \"{col}\" {ctype}")
-                        print(f" [DB] Migrated \"{table_name}\": Added {col}")
-            except Exception as e:
-                print(f" [DB] Migration error for \"{table_name}\": {e}")
-            conn.commit()
+        if self.use_postgres:
+            # Postgres migration check would be different via information_schema
+            pass
+        else:
+            with self._conn() as conn:
+                try:
+                    cursor = conn.execute(f"PRAGMA table_info(\"{table_name}\")")
+                    existing = [c[1] for c in cursor.fetchall()]
+                    for col, ctype in REQUIRED:
+                        if col not in existing:
+                            conn.execute(f"ALTER TABLE \"{table_name}\" ADD COLUMN \"{col}\" {ctype}")
+                except Exception as e:
+                    logging.error(f" [DB] Migration error: {e}")
+                conn.commit()
 
     def _migrate(self):
-        with self._conn() as conn:
-            cursor = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND (name LIKE '%_insights' OR name LIKE '%_forecasts')")
-            for row in cursor.fetchall():
-                self._migrate_table(row[0])
+        if not self.use_postgres:
+            with self._conn() as conn:
+                cursor = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND (name LIKE '%_insights' OR name LIKE '%_forecasts')")
+                for row in cursor.fetchall():
+                    self._migrate_table(row[0])
 
     def register_bu(self, bu_name: str):
         prefix = _safe_table_name(bu_name)
-        with self._conn() as conn:
-            conn.execute("""
-                INSERT INTO _bu_registry (bu_name, table_prefix, last_upload)
-                VALUES (?, ?, CURRENT_TIMESTAMP)
-                ON CONFLICT(bu_name) DO UPDATE SET last_upload = CURRENT_TIMESTAMP
-            """, (bu_name, prefix))
-            conn.commit()
+        if self.use_postgres:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("""
+                        INSERT INTO _bu_registry (bu_name, table_prefix, last_upload)
+                        VALUES (%s, %s, CURRENT_TIMESTAMP)
+                        ON CONFLICT(bu_name) DO UPDATE SET last_upload = CURRENT_TIMESTAMP
+                    """, (bu_name, prefix))
+                conn.commit()
+        else:
+            with self._conn() as conn:
+                conn.execute("""
+                    INSERT INTO _bu_registry (bu_name, table_prefix, last_upload)
+                    VALUES (?, ?, CURRENT_TIMESTAMP)
+                    ON CONFLICT(bu_name) DO UPDATE SET last_upload = CURRENT_TIMESTAMP
+                """, (bu_name, prefix))
+                conn.commit()
         
-        # Ensure tables exist with V6 schema
         self._create_structured_table(f"{prefix}_raw", RAW_COLUMNS, "Date, BU_ID")
         self._create_structured_table(f"{prefix}_insights", INSIGHTS_COLUMNS, "Date, BU_ID")
         self._create_structured_table(f"{prefix}_forecasts", INSIGHTS_COLUMNS, "Date, BU_ID")
         return prefix
 
     def _create_structured_table(self, table_name: str, cols: List[str], pk: str):
-        with self._conn() as conn:
-            ddl = []
-            for c in cols:
-                ctype = COL_TYPES.get(c, "REAL DEFAULT 0.0")
-                if c in pk.split(", "): ctype = "TEXT"
-                ddl.append(f"\"{c}\" {ctype}")
-            
-            sql = f"CREATE TABLE IF NOT EXISTS \"{table_name}\" ({', '.join(ddl)}, PRIMARY KEY ({pk}))"
-            conn.execute(sql)
-            conn.commit()
-        self._migrate_table(table_name)
+        ddl = []
+        for c in cols:
+            ctype = COL_TYPES.get(c, "REAL DEFAULT 0.0")
+            if c in pk.split(", "): ctype = "TEXT"
+            # Postgres types
+            if self.use_postgres:
+                if ctype == "REAL DEFAULT 0.0": ctype = "DOUBLE PRECISION DEFAULT 0.0"
+                if ctype == "INTEGER DEFAULT 0": ctype = "INTEGER DEFAULT 0"
+            ddl.append(f"\"{c}\" {ctype}")
+        
+        sql_stm = f"CREATE TABLE IF NOT EXISTS \"{table_name}\" ({', '.join(ddl)}, PRIMARY KEY ({pk}))"
+        
+        if self.use_postgres:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(sql_stm)
+                conn.commit()
+        else:
+            with self._conn() as conn:
+                conn.execute(sql_stm)
+                conn.commit()
+            self._migrate_table(table_name)
 
     def upsert_raw(self, bu_name: str, records: List[Dict]):
         prefix = self.register_bu(bu_name)
         table = f"{prefix}_raw"
-        cols_str = ", ".join([f'"{c}"' for c in RAW_COLUMNS])
-        ph = ", ".join(["?"] * len(RAW_COLUMNS))
+        
+        prepared_records = []
+        for r in records:
+            row = {}
+            for c in RAW_COLUMNS:
+                val = r.get(c, 0)
+                if c in ENCRYPTED_COLS:
+                    val = encrypt_val(str(val))
+                row[c] = val
+            prepared_records.append(row)
+
+        if self.use_postgres:
+            self._batch_upsert_postgres(table, prepared_records, RAW_COLUMNS, ["Date", "BU_ID"])
+        else:
+            cols_str = ", ".join([f'"{c}"' for c in RAW_COLUMNS])
+            ph = ", ".join(["?"] * len(RAW_COLUMNS))
+            with self._conn() as conn:
+                sql_stm = f"INSERT OR REPLACE INTO \"{table}\" ({cols_str}) VALUES ({ph})"
+                conn.executemany(sql_stm, [[r.get(c, 0) for c in RAW_COLUMNS] for r in prepared_records])
+                conn.commit()
+
+    def _batch_upsert_postgres(self, table: str, records: List[Dict], cols: List[str], pks: List[str]):
+        if not records: return
+        cols_str = ", ".join([f'"{c}"' for c in cols])
+        placeholders = ", ".join(["%s"] * len(cols))
+        
+        update_parts = []
+        for c in cols:
+            if c not in pks:
+                update_parts.append(f'"{c}" = EXCLUDED."{c}"')
+        update_str = ", ".join(update_parts)
+        
+        sql_stm = f"""
+            INSERT INTO "{table}" ({cols_str})
+            VALUES ({placeholders})
+            ON CONFLICT ({", ".join([f'"{p}"' for p in pks])})
+            DO UPDATE SET {update_str}
+        """
+        
         with self._conn() as conn:
-            sql = f"INSERT OR REPLACE INTO \"{table}\" ({cols_str}) VALUES ({ph})"
-            conn.executemany(sql, [[r.get(c, 0) for c in RAW_COLUMNS] for r in records])
+            with conn.cursor() as cur:
+                data = [[r.get(c) for c in cols] for r in records]
+                cur.executemany(sql_stm, data)
             conn.commit()
 
     def upsert_insights(self, bu_name: str, records: List[Dict]):
@@ -174,63 +290,115 @@ class DatabaseManager:
 
     def _batch_upsert(self, table: str, records: List[Dict]):
         if not records: return
-        cols_str = ", ".join([f'"{c}"' for c in INSIGHTS_COLUMNS])
-        ph = ", ".join(["?"] * len(INSIGHTS_COLUMNS))
-        with self._conn() as conn:
-            sql = f"INSERT OR REPLACE INTO \"{table}\" ({cols_str}) VALUES ({ph})"
-            data = []
-            for r in records:
-                row = []
-                for c in INSIGHTS_COLUMNS:
-                    val = r.get(c)
-                    if val is None:
-                        # Preserve NULL for nullable columns, default 0 for metrics
-                        row.append(None if c in TEXT_COLS or c in NULLABLE_NUMERIC_COLS else 0)
-                    else:
-                        row.append(val)
-                data.append(row)
-            conn.executemany(sql, data)
-            conn.commit()
+        
+        prepared = []
+        for r in records:
+            row = {}
+            for c in INSIGHTS_COLUMNS:
+                val = r.get(c)
+                if val is None:
+                    val = None if c in TEXT_COLS or c in NULLABLE_NUMERIC_COLS else 0
+                if c in ENCRYPTED_COLS:
+                    val = encrypt_val(str(val))
+                row[c] = val
+            prepared.append(row)
+
+        if self.use_postgres:
+            self._batch_upsert_postgres(table, prepared, INSIGHTS_COLUMNS, ["Date", "BU_ID"])
+        else:
+            cols_str = ", ".join([f'"{c}"' for c in INSIGHTS_COLUMNS])
+            ph = ", ".join(["?"] * len(INSIGHTS_COLUMNS))
+            with self._conn() as conn:
+                sql_stm = f"INSERT OR REPLACE INTO \"{table}\" ({cols_str}) VALUES ({ph})"
+                data = [[r.get(c) for c in INSIGHTS_COLUMNS] for r in prepared]
+                conn.executemany(sql_stm, data)
+                conn.commit()
+
+    def _process_rows(self, rows) -> List[Dict]:
+        results = []
+        for r in rows:
+            d = dict(r)
+            for c in ENCRYPTED_COLS:
+                if c in d:
+                    d[c] = decrypt_val(d[c])
+            results.append(d)
+        return results
 
     def fetch_raw(self, bu_name: str) -> List[Dict]:
-        """Fetch raw rows for a BU ordered chronologically."""
         prefix = _safe_table_name(bu_name)
-        with self._conn() as conn:
-            try:
-                rows = conn.execute(f"SELECT * FROM \"{prefix}_raw\" ORDER BY Date ASC").fetchall()
-                return [dict(r) for r in rows]
-            except:
-                return []
+        if self.use_postgres:
+            with self._conn() as conn:
+                with conn.cursor(cursor_factory=extras.RealDictCursor) as cur:
+                    try:
+                        cur.execute(f"SELECT * FROM \"{prefix}_raw\" ORDER BY \"Date\" ASC")
+                        rows = cur.fetchall()
+                        return self._process_rows(rows)
+                    except: return []
+        else:
+            with self._conn() as conn:
+                try:
+                    rows = conn.execute(f"SELECT * FROM \"{prefix}_raw\" ORDER BY Date ASC").fetchall()
+                    return self._process_rows(rows)
+                except: return []
 
     def fetch_insights(self, bu_name: str) -> List[Dict]:
-        """Fetch insight rows (Verified) for a BU, newest first."""
         prefix = _safe_table_name(bu_name)
-        with self._conn() as conn:
-            try:
-                rows = conn.execute(f"SELECT * FROM \"{prefix}_insights\" ORDER BY Date DESC").fetchall()
-                return [dict(r) for r in rows]
-            except:
-                return []
+        if self.use_postgres:
+            with self._conn() as conn:
+                with conn.cursor(cursor_factory=extras.RealDictCursor) as cur:
+                    try:
+                        cur.execute(f"SELECT * FROM \"{prefix}_insights\" ORDER BY \"Date\" DESC")
+                        rows = cur.fetchall()
+                        return self._process_rows(rows)
+                    except: return []
+        else:
+            with self._conn() as conn:
+                try:
+                    rows = conn.execute(f"SELECT * FROM \"{prefix}_insights\" ORDER BY Date DESC").fetchall()
+                    return self._process_rows(rows)
+                except: return []
 
     def fetch_forecasts(self, bu_name: str) -> List[Dict]:
-        """Fetch forecast rows (Projected) for a BU, newest first."""
         prefix = _safe_table_name(bu_name)
-        with self._conn() as conn:
-            try:
-                rows = conn.execute(f"SELECT * FROM \"{prefix}_forecasts\" ORDER BY Date DESC").fetchall()
-                return [dict(r) for r in rows]
-            except:
-                return []
+        if self.use_postgres:
+            with self._conn() as conn:
+                with conn.cursor(cursor_factory=extras.RealDictCursor) as cur:
+                    try:
+                        cur.execute(f"SELECT * FROM \"{prefix}_forecasts\" ORDER BY \"Date\" DESC")
+                        rows = cur.fetchall()
+                        return self._process_rows(rows)
+                    except: return []
+        else:
+            with self._conn() as conn:
+                try:
+                    rows = conn.execute(f"SELECT * FROM \"{prefix}_forecasts\" ORDER BY Date DESC").fetchall()
+                    return self._process_rows(rows)
+                except: return []
 
     def mark_analysed(self, bu_name: str, accuracy=0.0, meta=None):
-        with self._conn() as conn:
-            conn.execute("""
-                UPDATE _bu_registry SET last_analyse = CURRENT_TIMESTAMP, 
-                last_accuracy = ?, performance_metadata = ? WHERE bu_name = ?
-            """, (accuracy, json.dumps(meta or {}), bu_name))
-            conn.commit()
+        if self.use_postgres:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("""
+                        UPDATE _bu_registry SET last_analyse = CURRENT_TIMESTAMP, 
+                        last_accuracy = %s, performance_metadata = %s WHERE bu_name = %s
+                    """, (accuracy, json.dumps(meta or {}), bu_name))
+                conn.commit()
+        else:
+            with self._conn() as conn:
+                conn.execute("""
+                    UPDATE _bu_registry SET last_analyse = CURRENT_TIMESTAMP, 
+                    last_accuracy = ?, performance_metadata = ? WHERE bu_name = ?
+                """, (accuracy, json.dumps(meta or {}), bu_name))
+                conn.commit()
 
     def list_bus(self) -> List[str]:
-        with self._conn() as conn:
-            rows = conn.execute("SELECT bu_name FROM _bu_registry ORDER BY bu_name").fetchall()
-            return [r[0] for r in rows]
+        if self.use_postgres:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT bu_name FROM _bu_registry ORDER BY bu_name")
+                    return [r[0] for r in cur.fetchall()]
+        else:
+            with self._conn() as conn:
+                rows = conn.execute("SELECT bu_name FROM _bu_registry ORDER BY bu_name").fetchall()
+                return [r[0] for r in rows]

@@ -19,6 +19,15 @@ app.add_middleware(
 # Startup Events
 @app.on_event("startup")
 async def startup_event():
+    # Ensure database is initialized and healthy (Postgres or SQLite)
+    try:
+        from app.database.db_manager import DatabaseManager
+        db = DatabaseManager()
+        db.list_bus()
+        print(" [√] Database Health Check: Connection Successful.")
+    except Exception as e:
+        print(f" [!] CRITICAL: Database Health Check failed: {e}")
+    
     # Initialise the background Microsoft Graph monitor
     start_graph_monitor()
 
