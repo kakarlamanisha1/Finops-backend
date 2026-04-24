@@ -236,7 +236,8 @@ class GraphEmailMonitor:
                 "budget", "forecast", "expense", "receipt", "ledger", "statement",
                 "balance", "cash flow", "ebitda", "target", "projection", "actuals",
                 "variance", "p&l", "payable", "receivable", "payroll", "tax", "finance",
-                "financial", "update", "data", "monthly", "weekly", "quarterly"
+                "financial", "update", "data", "monthly", "weekly", "quarterly",
+                "sales", "business"
             ]
             if not any(kw in subject for kw in keywords):
                 logger.info(f"   [Skip] '{raw_subject}' from {sender} (Subject failed finance keyword filter)")

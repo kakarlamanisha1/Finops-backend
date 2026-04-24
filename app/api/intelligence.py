@@ -243,3 +243,109 @@ async def get_anomalies(bu_name: str):
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+from pydantic import BaseModel
+from typing import List, Optional, Any
+
+class PredictionContext(BaseModel):
+    kpi_data:  Optional[List[Any]] = []
+    ai_summary: Optional[str] = ""
+    risks:     Optional[List[Any]] = []
+    anomalies: Optional[List[Any]] = []
+    scenario:  Optional[Any] = None
+
+@router.post("/ai-predictions/{bu_name}")
+async def get_ai_predictions(bu_name: str, ctx: PredictionContext):
+    """
+    Synthesizes ALL intelligence signals through the LLM to produce
+    structured forward-looking predictions with confidence scores.
+    """
+    import json as _json, re as _re, logging
+    logger = logging.getLogger("AIPredictions")
+
+    try:
+        # ── Build intelligence brief ───────────────────────────────────────────
+        kpi_lines = "\n".join([
+            f"  - {k.get('title','')}: {k.get('value','')} (Target: {k.get('target','N/A')}, Trend: {k.get('trendText','N/A')})"
+            for k in (ctx.kpi_data or [])
+        ]) or "  No KPI data available."
+
+        risk_lines = "\n".join([
+            f"  - [{r.get('severity','?')}] {r.get('title','')}: {r.get('description','')}"
+            for r in (ctx.risks or [])
+        ]) or "  No active risk alerts."
+
+        anomaly_lines = "\n".join([
+            f"  - [{a.get('severity','?')}] {a.get('type','')}: {a.get('detail','')} (Date: {a.get('date','N/A')})"
+            for a in (ctx.anomalies or [])
+        ]) or "  No anomalies detected."
+
+        scenario_line = "  No scenario run."
+        if ctx.scenario and isinstance(ctx.scenario, dict) and ctx.scenario.get("impact"):
+            imp = ctx.scenario["impact"]
+            scenario_line = f"  Profit Impact: {imp.get('profit_impact_label','N/A')}, Cash Impact: {imp.get('cash_impact_label','N/A')}"
+
+        # ── Build Llama 3 prompt ───────────────────────────────────────────────
+        llama_prompt = (
+            "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n"
+            "You are a senior CFO-level financial analyst. You read financial intelligence signals "
+            "and produce highly detailed, structured, data-driven predictions. Always respond with ONLY valid JSON.\n"
+            "<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n"
+            f"Generate a comprehensive prediction briefing for Business Unit: {bu_name}\n\n"
+            f"=== FORECASTED KPIs ===\n{kpi_lines}\n\n"
+            f"=== AI FINANCIAL SUMMARY ===\n{ctx.ai_summary or 'No summary available.'}\n\n"
+            f"=== RISK ALERTS ===\n{risk_lines}\n\n"
+            f"=== ANOMALY DETECTION ===\n{anomaly_lines}\n\n"
+            f"=== SCENARIO SIMULATION ===\n{scenario_line}\n\n"
+            "CRITICAL: Your entire analysis MUST be strictly tailored to the specific nature of this Business Unit. If it is a manufacturing unit, explicitly analyze production costs, supply chain factors, and operational efficiency as the reasons for profits or losses, and suggest manufacturing-specific improvements. If it is a services/software unit, focus on OPEX and margins. State EXACTLY why the unit achieved profits or incurred losses based on the data, and provide precise, actionable industry-specific improvements.\n"
+            "Provide an extensive, deeply analytical 8-10 sentence executive prediction and strategy briefing for the upcoming quarter inside the 'narrative' field.\n"
+            "In your narrative, explicitly forecast how the unit's financial health will evolve in the short term (next few months) and long term (next year) based on the current trajectory.\n"
+            "Ensure the 6 predictions and action items are strictly customized to the unit's specific industry context.\n"
+            "Remove all unnecessary filler words, introductions, and generic statements. Get straight to the point.\n"
+            "Return ONLY this JSON (no markdown, no extra text):\n"
+            '{"narrative": "[Insert your executive prediction briefing here]", '
+            '"predictions": ['
+            '{"category": "Revenue Outlook", "prediction": "Detailed prediction...", "action_item": "Strategic action to take...", "outlook": "positive", "confidence": 80},'
+            '{"category": "Cost Pressure", "prediction": "Detailed prediction...", "action_item": "Strategic action to take...", "outlook": "neutral", "confidence": 72},'
+            '{"category": "Cash Flow", "prediction": "Detailed prediction...", "action_item": "Strategic action to take...", "outlook": "negative", "confidence": 68},'
+            '{"category": "Risk Mitigation", "prediction": "Detailed prediction...", "action_item": "Strategic action to take...", "outlook": "neutral", "confidence": 75},'
+            '{"category": "Growth Opportunity", "prediction": "Detailed prediction...", "action_item": "Strategic action to take...", "outlook": "positive", "confidence": 85},'
+            '{"category": "Operational Efficiency", "prediction": "Detailed prediction...", "action_item": "Strategic action to take...", "outlook": "neutral", "confidence": 70}'
+            "]}\n"
+            "<|eot_id|><|start_header_id|>assistant<|end_header_id|>"
+        )
+
+        logger.info(f" [AIPred] Calling Bedrock for BU: {bu_name}")
+
+        # ── Call Bedrock (same pattern as summarize_dashboard) ─────────────────
+        response = rag_engine.bedrock.invoke_model(
+            modelId=rag_engine.model_id,
+            body=_json.dumps({
+                "prompt": llama_prompt,
+                "max_gen_len": 1500,
+                "temperature": 0.4,
+                "top_p": 0.9
+            })
+        )
+        raw = _json.loads(response.get('body').read()).get('generation', '').strip()
+        logger.info(f" [AIPred] Raw LLM output: {raw[:200]}")
+
+        # ── Extract JSON from response ─────────────────────────────────────────
+        match = _re.search(r'\{[\s\S]*\}', raw)
+        if match:
+            result = _json.loads(match.group())
+        else:
+            result = {
+                "narrative": raw or "Predictions generated. Please review the financial data.",
+                "predictions": []
+            }
+
+        return {"bu": bu_name, "status": "ok", **result}
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f" [AIPred] Error: {str(e)}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
+
