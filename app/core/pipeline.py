@@ -1,17 +1,20 @@
 import re
 import pandas as pd
 import os
+import logging
 from app.database.db_manager import DatabaseManager
 from app.core.intelligence_engine import IntelligenceEngine
 from app.core.doc_processor import DocProcessor
 
-db = DatabaseManager()   # single shared instance, single DB
+# Configure Logger for Pipeline
+logger = logging.getLogger(__name__)
 
+db = DatabaseManager()
 
 class FinancialPipeline:
     def __init__(self):
         self.processor = DocProcessor()
-        # Adaptive ETL Rules: Maps common variations to our golden schema
+        # Elite Adaptive Schema: Enterprise Variations for Golden Schema Mapping
         self.adaptive_schema = {
             'Date': ['date', 'invoice date', 'period', 'month', 'transaction date', 'billing date'],
             'BU_ID': ['bu id', 'dept id', 'store code', 'branch code'], # MUST be above BU_Name to prevent 'bu' matching first
@@ -34,56 +37,36 @@ class FinancialPipeline:
             'Cash_Outflow': ['outflow', 'paid', 'cash out', 'disbursements']
         }
 
-    # ─── Unstructured Text Parser ────────────────────────────────────────
-
-
     def _parse_unstructured_text(self, text: str, source_file: str = "") -> dict:
-        """
-        Extracts financial values from a raw text blob (PDF receipt / OCR invoice).
-        Uses regex patterns to find amounts, dates, and labels.
-        Maps them to golden schema columns.
-        """
+        """Extracts financial values from raw text via regex patterns."""
         rec = {}
-
-        # ── 1. Extract Date ───────────────────────────────────────────────────
+        # 1. Date Extraction
         date_patterns = [
-            r'(?:Date paid|Invoice Date|Date|Period)[:\s]+([A-Za-z]+ ?\d{1,2},? ?\d{4})',
-            r'(?:Date paid|Date)[:\s]+(\d{4}-\d{2}-\d{2})',
+            r'(?i)(?:Date paid|Invoice Date|Date|Period|As of)[:\s]+([A-Za-z0-9, ]+)',
             r'(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})',
-            r'([A-Za-z]+ \d{1,2},? \d{4})',
+            r'(\d{4}-\d{2}-\d{2})'
         ]
         for pat in date_patterns:
-            m = re.search(pat, text, re.IGNORECASE)
+            m = re.search(pat, text)
             if m:
                 rec['Date'] = m.group(1).strip()
                 break
 
-        # ── 2. Extract Monetary Totals ────────────────────────────────────────
-        # Priority order: Amount paid > Total > Subtotal
+        # 2. Monetary Extraction
         amount_patterns = [
-            (r'Amount paid[:\s]+\$?([\d,]+\.?\d*)',  'Net_Revenue'),
-            (r'Total[:\s]+\$?([\d,]+\.?\d*)',         'Net_Revenue'),
-            (r'Subtotal[:\s]+\$?([\d,]+\.?\d*)',      'Net_Revenue'),
-            (r'Invoice Amount[:\s]+\$?([\d,]+\.?\d*)', 'Net_Revenue'),
-            (r'Revenue[:\s]+\$?([\d,]+\.?\d*)',        'Net_Revenue'),
-            (r'(?:COGS|Cost of Goods)[:\s]+\$?([\d,]+\.?\d*)', 'COGS'),
-            (r'(?:Operating Expense|OpEx|Expenses)[:\s]+\$?([\d,]+\.?\d*)', 'OpEx'),
-            (r'(?:Travel|T&E)[:\s]+\$?([\d,]+\.?\d*)', 'Travel_Exp'),
-            (r'(?:Tax|Sales Tax)[:\s]+\$?([\d,]+\.?\d*)', 'OpEx'),  # treat tax as OpEx
-            (r'(?:Cash Inflow|Received|Payments Collected)[:\s]+\$?([\d,]+\.?\d*)', 'Cash_Inflow'),
-            (r'(?:Cash Outflow|Disbursements|Paid Out)[:\s]+\$?([\d,]+\.?\d*)', 'Cash_Outflow'),
-            (r'(?:Receivables|AR|Accounts Receivable)[:\s]+\$?([\d,]+\.?\d*)', 'Receivables'),
-            (r'(?:Payables|AP|Accounts Payable)[:\s]+\$?([\d,]+\.?\d*)', 'Payables'),
-            (r'(?:Target|Budget)[:\s]+\$?([\d,]+\.?\d*)', 'Target_Revenue'),
+            (r'(?i)(?:Amount paid|Total|Subtotal|Revenue|Gross Income)[:\s]+\$?([\d,]+\.?\d*)', 'Net_Revenue'),
+            (r'(?i)(?:COGS|Cost of Goods|Direct Cost|Materials)[:\s]+\$?([\d,]+\.?\d*)', 'COGS'),
+            (r'(?i)(?:OpEx|Admin|Expenses|Mktg)[:\s]+\$?([\d,]+\.?\d*)', 'OpEx'),
+            (r'(?i)(?:Travel|T&E)[:\s]+\$?([\d,]+\.?\d*)', 'Travel_Exp'),
+            (r'(?i)(?:Target|Budget)[:\s]+\$?([\d,]+\.?\d*)', 'Target_Revenue')
         ]
         for pat, field in amount_patterns:
-            if field not in rec:   # first match wins per field
-                m = re.search(pat, text, re.IGNORECASE)
+            if field not in rec:
+                m = re.search(pat, text)
                 if m:
                     try:
                         rec[field] = float(m.group(1).replace(',', ''))
-                    except ValueError:
-                        pass
+                    except: pass
 
         # ── 3. BU / Entity Detection ─────────────────────────────────────────
         bu_match = re.search(
@@ -94,24 +77,19 @@ class FinancialPipeline:
 
         # ── 4. Source metadata ────────────────────────────────────────────────
         rec['_source_file'] = source_file
-        rec['_source_type'] = 'PDF_TEXT'
-
         return rec
 
-    # ─── Adaptive ETL Cleaning ────────────────────────────────────────────────
-    
     def _map_columns(self, raw_columns: list) -> dict:
-        """Adapts incoming arbitrary column names to the target schema."""
+        """Improved fuzzy column mapping."""
         mapping = {}
         for raw_col in raw_columns:
-            # Aggressively clean column names: replace underscores and newlines, collapse spaces
-            clean_col = str(raw_col).lower().strip()
-            clean_col = clean_col.replace('_', ' ').replace('\n', '').replace('\r', '')
-            clean_col = ' '.join(clean_col.split()) # compress multiple espacios to 1
-
+            clean_col = str(raw_col).lower().replace('_', ' ').strip()
+            clean_col = ' '.join(clean_col.split())
+            
+            # Exact Match First
             matched = False
             for target, synonyms in self.adaptive_schema.items():
-                if any(syn in clean_col for syn in synonyms):
+                if clean_col == target.lower() or any(clean_col == syn for syn in synonyms):
                     mapping[raw_col] = target
                     print(f" [ETL] Matched: '{raw_col}' → {target}")
                     matched = True
@@ -123,122 +101,72 @@ class FinancialPipeline:
         return mapping
 
     def refine_data(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Self-healing, adaptive cleaner for unstandardized data."""
-        
-        # 1. Schema Mapping
+        """Advanced Refinement: Handles multi-BU collation and schema enforcement."""
         col_map = self._map_columns(df.columns)
         df = df.rename(columns=col_map)
-        df = df.loc[:, ~df.columns.duplicated()]
+        
+        # Combine duplicated columns by taking the first non-null value per row
+        # This prevents data loss if e.g. 'Revenue' and 'Total Sales' both exist and map to 'Net_Revenue'
+        df = df.T.groupby(level=0).first().T
 
-        # Ensure all required columns exist with safe defaults
-        required = {
-            'Date': '2000-01-01', 'BU_ID': 'N/A', 'BU_Name': 'Global_Ingestion',
+        defaults = {
+            'Date': '2026-01-01', 'BU_ID': 'N/A', 'BU_Name': 'Global_Ingestion',
             'Net_Revenue': 0.0, 'Target_Revenue': 0.0, 'Forecast_Revenue': 0.0,
-            'COGS': 0.0, 'OpEx': 0.0, 'Fixed_Cost': 0.0, 'Variable_Cost': 0.0,
-            'Cash_Inflow': 0.0, 'Cash_Outflow': 0.0, 'Receivables': 0.0,
-            'Payables': 0.0, 'Inventory': 0.0, 'Credit_Sales': 0.0,
-            'Credit_Purchases': 0.0, 'Travel_Exp': 0.0,
+            'COGS': 0.0, 'OpEx': 0.0, 'Travel_Exp': 0.0,
+            'Cash_Inflow': 0.0, 'Cash_Outflow': 0.0, 'Receivables': 0.0, 'Payables': 0.0, 'Inventory': 0.0
         }
-        for col, default in required.items():
+        for col, default in defaults.items():
             if col not in df.columns:
                 df[col] = default
 
-        # 2. Context & String Cleaning
+        # Clean Identifiers
         for col in ['BU_ID', 'BU_Name']:
-            df[col] = df[col].astype(str).str.strip().replace(['nan', 'None', ''], 'Global_Ingestion')
+            df[col] = df[col].astype(str).str.strip().replace(['nan', 'None', '', '0', '0.0'], 'Global_Ingestion')
 
-        # 3. Temporal Normalization (Handle weird Date formats)
-        df['Date'] = pd.to_datetime(df['Date'], errors='coerce') \
-                       .dt.strftime('%Y-%m-%d') \
-                       .fillna('2000-01-01')
+        # Temporal Normalization
+        df['Date'] = pd.to_datetime(df['Date'], errors='coerce').dt.strftime('%Y-%m-%d').fillna('2026-01-01')
 
-        # 4. Financial Value Extraction (Strip currencies, commas, trailing text)
+        # Numeric Extraction
         numeric_cols = [
-            'Net_Revenue', 'Target_Revenue', 'Forecast_Revenue',
-            'COGS', 'OpEx', 'Fixed_Cost', 'Variable_Cost',
-            'Cash_Inflow', 'Cash_Outflow', 'Receivables', 'Payables',
-            'Inventory', 'Credit_Sales', 'Credit_Purchases', 'Travel_Exp',
+            'Net_Revenue', 'Target_Revenue', 'Forecast_Revenue', 'COGS', 'OpEx', 'Travel_Exp',
+            'Cash_Inflow', 'Cash_Outflow', 'Receivables', 'Payables', 'Inventory'
         ]
         for col in numeric_cols:
-            # Extract only digits and decimal points, ignoring currencies and characters
             extracted = df[col].astype(str).str.extract(r'([-+]?[0-9,]+(?:\.[0-9]+)?)')[0]
-            extracted = extracted.str.replace(',', '')
+            extracted = extracted.str.replace(',', '', regex=False)
             df[col] = pd.to_numeric(extracted, errors='coerce').fillna(0.0)
 
-        # De-duplicate by keeping the latest loaded record per Date + BU
-        df = df.drop_duplicates(subset=['Date', 'BU_ID'], keep='last')
+        # SECURITY FIX: Use Date + BU_ID + BU_Name to prevent over-dropping duplicates
+        # This ensures multiple BUs with the same date are PRESERVED.
+        df = df.drop_duplicates(subset=['Date', 'BU_ID', 'BU_Name'], keep='last')
 
-        # 5. ── GOLDEN SCHEMA WHITELIST ─────────────────────────────────────────
-        # Drop ANY column that is not part of the official schema.
-        # This prevents raw extraction artifacts (_source_file, Raw_PDF_Text,
-        # Page, Data_Type, Raw_OCR_Text, etc.) from polluting the database.
         GOLDEN_COLUMNS = [
-            'Date', 'BU_ID', 'BU_Name',
-            'Net_Revenue', 'Target_Revenue', 'Forecast_Revenue',
-            'COGS', 'OpEx', 'Fixed_Cost', 'Variable_Cost',
-            'Cash_Inflow', 'Cash_Outflow',
-            'Receivables', 'Payables', 'Inventory',
-            'Credit_Sales', 'Credit_Purchases',
-            'Travel_Exp',
+            'Date', 'BU_ID', 'BU_Name', 'Net_Revenue', 'Target_Revenue', 'Forecast_Revenue',
+            'COGS', 'OpEx', 'Travel_Exp', 'Cash_Inflow', 'Cash_Outflow', 'Receivables', 'Payables', 'Inventory'
         ]
-        # Keep only columns that exist in the dataframe AND are in the whitelist
-        cols_to_keep = [c for c in GOLDEN_COLUMNS if c in df.columns]
-        return df[cols_to_keep]
-
-
-    # ─── Upload ───────────────────────────────────────────────────────────────
+        return df[[c for c in GOLDEN_COLUMNS if c in df.columns]]
 
     def run(self, file_path: str) -> dict:
-        """
-        Ingest any supported file (CSV/Excel/PDF/Word) into finops.db.
-        Returns a dict: {"total": int, "bus": list[str]}
-        """
-        if not os.path.exists(file_path):
-            raise FileNotFoundError(file_path)
+        """End-to-End ingestion with multimodal support."""
+        if not os.path.exists(file_path): raise FileNotFoundError(file_path)
 
-        # Use Multimodal DocProcessor instead of raw pandas read
         raw_data = self.processor.process(file_path)
-        if not raw_data:
-            return {"total": 0, "bus": []}
+        if not raw_data: return {"total": 0, "bus": []}
 
-        # ── Pre-process: Convert raw text blobs to structured records ─────────
-        structured = []
+        all_records = []
         for rec in raw_data:
-            raw_text = rec.get('Raw_PDF_Text') or rec.get('Raw_OCR_Text')
-            if raw_text:
-                # Parse unstructured text into financial fields
-                parsed = self._parse_unstructured_text(
-                    raw_text,
-                    source_file=rec.get('_source_file', '')
-                )
-                if parsed.get('Net_Revenue') or parsed.get('COGS') or parsed.get('OpEx'):
-                    structured.append(parsed)
-                    import logging
-                    logging.getLogger(__name__).info(
-                        f" [Pipeline] Parsed unstructured PDF text → "
-                        f"Net_Revenue={parsed.get('Net_Revenue', 0)}, "
-                        f"COGS={parsed.get('COGS', 0)}, "
-                        f"Date={parsed.get('Date', '?')}, "
-                        f"BU={parsed.get('BU_Name', '?')}"
-                    )
-                else:
-                    import logging
-                    logging.getLogger(__name__).warning(
-                        f" [Pipeline] Could not extract financial values from PDF text. "
-                        f"Snippet: {raw_text[:120]}..."
-                    )
+            text = rec.get('Raw_PDF_Text') or rec.get('Raw_OCR_Text')
+            if text:
+                parsed = self._parse_unstructured_text(text, source_file=rec.get('_source_file', ''))
+                if any(parsed.get(f) for f in ['Net_Revenue', 'COGS', 'OpEx']):
+                    all_records.append(parsed)
             else:
-                # Already structured (CSV row, table row, Vision output)
-                structured.append(rec)
+                all_records.append(rec)
 
-        if not structured:
-            return {"total": 0, "bus": []}
+        if not all_records: return {"total": 0, "bus": []}
 
-        df = pd.DataFrame(structured)
+        df = pd.DataFrame(all_records)
         df = self.refine_data(df)
-
-        if 'BU_Name' not in df.columns:
-            return {"total": 0, "bus": []}
 
         total = 0
         updated_bus = []
@@ -248,7 +176,6 @@ class FinancialPipeline:
                 bu_name = 'FinSight_General'
 
             records = group_df.to_dict(orient='records')
-            print(f" [Upload] BU='{bu_name}' → {len(records)} rows (upserting...)")
             db.upsert_raw(bu_name, records)
             total += len(records)
             updated_bus.append(bu_name)
@@ -335,19 +262,11 @@ class FinancialPipeline:
     # ─── Analyse ─────────────────────────────────────────────────────────────
 
     def analyse_business(self, bu_name: str) -> int:
-        """
-        Run the Intelligence Engine for a specific BU.
-        Reads from {bu}_raw, writes computed insights to {bu}_insights.
-        """
-        print(f" [*] Analysing: '{bu_name}'")
-
         raw_data = db.fetch_raw(bu_name)
-        if not raw_data:
-            raise ValueError(f"No raw data found for '{bu_name}'. Upload data first.")
-
-        df = pd.DataFrame(raw_data)
+        if not raw_data: raise ValueError(f"No data for '{bu_name}'")
         engine = IntelligenceEngine(bu_name)
-        engine.process_insights(df)
+        engine.process_insights(pd.DataFrame(raw_data))
+        return len(raw_data)
 
         return len(df)
 

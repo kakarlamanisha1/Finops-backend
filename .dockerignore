@@ -1,0 +1,38 @@
+# Git
+.git
+.gitignore
+.gitattributes
+
+# Environments & Secrets
+.env
+.venv
+venv/
+ENV/
+env/
+*mail/
+# Cache & Compiled code
+__pycache__/
+*.py[cod]
+*$py.class
+
+# IDE & OS Files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Project Specific (Paths we don't want copied into the API container)
+data/
+logs/
+scratch/
+
+# Python packaging/distribution
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+*.egg-info/
+.installed.cfg
+*.egg
