@@ -86,10 +86,13 @@ async def get_formatted_dashboard(bu_name: str, mode: str = "Forecast", time_fil
             )
             payload["ai_summary"] = live_summary
 
-        return {"bu": bu_name, "status": "ok", **payload}
+        from fastapi.encoders import jsonable_encoder
+        return jsonable_encoder({"bu": bu_name, "status": "ok", **payload})
     except HTTPException:
         raise
     except Exception as e:
+        import traceback
+        print(f" [!] Dashboard Error: {e}\n{traceback.format_exc()}")
         raise HTTPException(status_code=500, detail=str(e))
 
 

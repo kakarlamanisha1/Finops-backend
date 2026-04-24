@@ -227,28 +227,40 @@ class GraphEmailMonitor:
         for msg in messages:
             message_id = msg.get("id")
             raw_subject = msg.get("subject") or "no_subject"
-            subject = raw_subject.replace(" ", "_").lower()
+            subject_token = raw_subject.replace(" ", "_").lower()
             sender = msg.get("from", {}).get("emailAddress", {}).get("address", "Unknown Sender")
-            
-            # CONDITION-BASED FILTERING (Expanded for Finance)
-            keywords = [
-                "report", "invoice", "revenue", "profit", "bu", "zamil", "finops",
+
+            # 🛡️ GATE 3: SENDER SANCTUARY (STRICT VIP LIST)
+            # Only accept emails from specific approved addresses in .env
+            authorized = os.getenv("AUTHORIZED_EMAILS", "").lower()
+            authorized_list = [e.strip() for e in authorized.split(",") if e.strip()]
+
+            if sender.lower() not in authorized_list:
+                logger.info(f"   [BLOCKED: UNAUTHORIZED SENDER] '{raw_subject}' from {sender}.")
+                continue
+
+            # 🛡️ GATE 1: STRICT SUBJECT FILTER (ELITE FINANCE ONLY)
+            finance_keywords = [
+                "p&l", "ebitda", "revenue", "profit", "invoice", "bu ", "finops",
                 "budget", "forecast", "expense", "receipt", "ledger", "statement",
-                "balance", "cash flow", "ebitda", "target", "projection", "actuals",
-                "variance", "p&l", "payable", "receivable", "payroll", "tax", "finance",
-                "financial", "update", "data", "monthly", "weekly", "quarterly"
+                "balance", "cash flow", "target", "projection", "actuals", "variance",
+                "payable", "receivable", "payroll", "tax", "finance", "financial", "report"
             ]
-            if not any(kw in subject for kw in keywords):
-                logger.info(f"   [Skip] '{raw_subject}' from {sender} (Subject failed finance keyword filter)")
+            
+            subject_lower = raw_subject.lower()
+            if not any(kw in subject_lower for kw in finance_keywords):
+                logger.info(f"   [BLOCKED: NON-FINANCE] '{raw_subject}' from {sender}.")
                 sync_status["skipped"] = raw_subject
                 continue
 
-            logger.info(f"   [MATCH] Processing attachments from '{raw_subject}' (Sender: {sender})")
-            sync_status["status"] = "Processing"
-            # Stage 1, Step 2: Attachments downloaded
-            update_pipeline_step(0, 1, "In Progress")
+            # 🛡️ GATE 4: MANDATORY ATTACHMENT LOCK
+            if not msg.get("hasAttachments", False):
+                logger.info(f"   [BLOCKED: NO ATTACHMENTS] '{raw_subject}' from {sender}.")
+                continue
 
+            # Save to central data store
             attachments_url = f"{GRAPH_BASE_URL}/users/{self.user_email}/messages/{message_id}/attachments"
+            # (Logic continues below...)
             response = requests.get(attachments_url, headers=headers)
             if response.status_code != 200: continue
 
@@ -258,7 +270,7 @@ class GraphEmailMonitor:
                     file_name = att.get("name")
                     content_bytes = att.get("contentBytes")
 
-                    if not content_bytes: continue
+                    if not content_bytes or not file_name: continue
 
                     # Save to central data store
                     safe_filename = f"{message_id[:8]}_{file_name}"

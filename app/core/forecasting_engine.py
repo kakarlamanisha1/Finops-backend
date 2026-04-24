@@ -252,7 +252,7 @@ class XGBoostForecaster:
 
             proj = last_row.to_dict()
             proj.update({
-                "Date":                 next_date.strftime("%Y-%m-%d"),
+                "Date":                 next_date.date(),
                 "Net_Revenue":          0.0,  # Realized only at month-end
                 "Forecast_Revenue":     round(pred_revenue, 2),
                 "Forecast_Lower":       round(lower, 2),

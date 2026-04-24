@@ -753,12 +753,32 @@ def format_dashboard(matrix: list, time_filter: str = "MTD", mode: str = "Foreca
     if not matrix:
         return {}
 
-    verified_records  = [r for r in matrix if r.get("Processing_Status") == "Verified"]
-    projected_records = [r for r in matrix if r.get("Processing_Status") == "Projected"]
+    # --- STABILITY HORIZON (V5) ---
+    # Identify the latest month that has at least 15 BUs reporting (Group View)
+    # or just use the latest month for single-BU queries.
+    date_counts = {}
+    for r in matrix:
+        d_str = str(r.get("Date"))
+        date_counts[d_str] = date_counts.get(d_str, 0) + 1
+    
+    # Is this a Group View? (More than 1 unique BU ID in the dataset)
+    unique_bus = len(set(r.get("BU_ID") for r in matrix))
+    
+    if unique_bus > 1:
+        # Filter for months with 15+ reporting units
+        stable_dates = sorted([d for d, c in date_counts.items() if c >= 15], reverse=True)
+        # If no month meets the threshold, fall back to the absolute latest
+        latest_stable_date = stable_dates[0] if stable_dates else str(matrix[0].get("Date"))
+        
+        verified_records  = [r for r in matrix if r.get("Processing_Status") == "Verified" and str(r.get("Date")) <= latest_stable_date]
+        projected_records = [r for r in matrix if r.get("Processing_Status") == "Projected" and str(r.get("Date")) <= latest_stable_date]
+    else:
+        verified_records  = [r for r in matrix if r.get("Processing_Status") == "Verified"]
+        projected_records = [r for r in matrix if r.get("Processing_Status") == "Projected"]
 
     if mode.lower() == "forecast" and projected_records:
         latest = aggregate_period(projected_records, time_filter)
-        prev   = verified_records[0] if verified_records else None
+        prev   = verified_records[0] if verified_records else (projected_records[1] if len(projected_records) > 1 else None)
     else:
         historical = verified_records if verified_records else matrix
         latest = aggregate_period(historical, time_filter)

@@ -158,6 +158,8 @@ class FinancialPipeline:
             text = rec.get('Raw_PDF_Text') or rec.get('Raw_OCR_Text')
             if text:
                 parsed = self._parse_unstructured_text(text, source_file=rec.get('_source_file', ''))
+                
+                # Retire Gate 4: Now accept ANY record with a core metric
                 if any(parsed.get(f) for f in ['Net_Revenue', 'COGS', 'OpEx']):
                     all_records.append(parsed)
             else:

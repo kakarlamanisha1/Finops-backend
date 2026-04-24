@@ -1,3 +1,4 @@
+import datetime
 import pandas as pd
 from app.database.db_manager import DatabaseManager
 from app.core.forecasting_engine import XGBoostForecaster
@@ -21,15 +22,34 @@ class IntelligenceEngine:
         # Combine historical with current batch for better training
         full_df = pd.concat([hist_df, df], ignore_index=True) if not hist_df.empty else df
         full_df = full_df.drop_duplicates(subset=['Date', 'BU_ID'], keep='last')
+
+        # --- UNIFIED SANITIZER (V4.0) ---
+        # 1. Date Sanitization (Fixes '<' not supported between str and datetime)
+        date_cols = ['Date']
+        for col in date_cols:
+            if col in full_df.columns:
+                # Convert to datetime then extract date object for consistent comparison
+                full_df.loc[:, col] = pd.to_datetime(full_df[col], errors='coerce').dt.date
         
-        # Safe defaults for meta fields to prevent NaN-collapsing confidence scores
+        # 2. Numeric Sanitizer (V3.2)
+        # Ensure all financial columns are numbers, not strings
+        numeric_cols = [
+            'Net_Revenue', 'Target_Revenue', 'Forecast_Revenue', 'COGS', 'OpEx', 
+            'Travel_Exp', 'Fixed_Cost', 'Variable_Cost', 'Receivables', 'Payables', 
+            'Inventory', 'Cash_Inflow', 'Cash_Outflow', 'OCR_Confidence'
+        ]
+        for col in numeric_cols:
+            if col in full_df.columns:
+                full_df.loc[:, col] = pd.to_numeric(full_df[col], errors='coerce').fillna(0.0)
+
+        # 3. Meta Field Resiliency
         meta_cols = {'OCR_Confidence': 1.0, 'Manual_Adjustment': 0.0, 'Target_Revenue': 0.0}
         for col, val in meta_cols.items():
             if col in full_df.columns:
-                full_df[col] = full_df[col].fillna(val)
+                full_df.loc[:, col] = full_df[col].fillna(val)
             else:
-                full_df[col] = val
-
+                full_df.loc[:, col] = val
+        
         # Use XGBoost to project future revenue
         print(f" [Engine] Running XGBoost Forecaster...")
         forecaster = XGBoostForecaster(forecast_periods=3)
@@ -147,7 +167,7 @@ class IntelligenceEngine:
             rec['Travel_Exp'] = travel_exp
             
             # Use Statistics from History to detect Outliers
-            bu_hist = hist_df[hist_df['BU_ID'] == bu_id] if not hist_df.empty else pd.DataFrame()
+            bu_hist = hist_df[hist_df['BU_ID'] == bu_id].copy() if not hist_df.empty else pd.DataFrame()
             
             # 1. Travel Spend (Z-Score > 2.5 is a 99% Outlier)
             if not bu_hist.empty and len(bu_hist) > 3:

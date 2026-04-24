@@ -36,14 +36,25 @@ def shutdown_event():
     if scheduler.running:
         scheduler.shutdown()
 
-# Include Routers with /api prefix (Production Standard)
-app.include_router(ingestion_router, prefix="/api", tags=["Ingestion"])
-app.include_router(intelligence_router, prefix="/api", tags=["Intelligence"])
-app.include_router(chat_router, prefix="/api", tags=["AI Chatbot"])
+# Include Routers at root level to match frontend hardcoded paths
+app.include_router(ingestion_router, tags=["Ingestion"])
+app.include_router(intelligence_router, tags=["Intelligence"])
+app.include_router(chat_router, tags=["AI Chatbot"])
 
 @app.get("/")
 async def root():
     return {"message": "Zamil Financial Intelligence API is Active", "status": "Ready", "worker": "Active"}
+
+# Legacy Compatibility Bridges (Fixes Frontend 404s)
+@app.get("/available-bus")
+async def available_bus_legacy():
+    from app.api.intelligence import get_available_bus
+    return await get_available_bus()
+
+@app.get("/dashboard-formatted/{bu_name}")
+async def dashboard_formatted_legacy(bu_name: str, mode: str = "Forecast", time_filter: str = "MTD"):
+    from app.api.intelligence import get_formatted_dashboard
+    return await get_formatted_dashboard(bu_name, mode, time_filter)
 
 if __name__ == "__main__":
     import uvicorn
