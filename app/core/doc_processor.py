@@ -8,6 +8,7 @@ from paddleocr import PaddleOCR
 import json
 import logging
 import warnings
+import re
 from typing import List, Dict
 
 # --- SILENCE THE NOISE ---
@@ -33,9 +34,8 @@ class DocProcessor:
 
     Classification Policy (NO vision API for classification):
       - Rule-based OpenCV classifier (ImageAnalyzer.classify_locally) decides routing.
-      - TEXT / SCAN   → PaddleOCR (local, free)
+      - TEXT / SCAN   → PaddleOCR (local, free) [STRICT: NO CLOUD FALLBACK]
       - CHART / GRAPH → Gemini Vision (cloud, only when confirmed by rules)
-      - Fallback      → Gemini Vision only if PaddleOCR output is unintelligible
     """
     _instance = None
 
@@ -66,7 +66,7 @@ class DocProcessor:
             logger.debug(" [DocProcessor] PaddleOCR initialized successfully.")
         except Exception as e:
             self.ocr_engine = None
-            logger.warning(f" [!] PaddleOCR init failed: {e}. Scanned docs will fall back to Gemini Vision.")
+            logger.warning(f" [!] PaddleOCR init failed: {e}. Local text processing unavailable.")
 
         # Gemini Vision — used ONLY for confirmed charts/graphs
         self.vision_engine = VisionEngine()
@@ -136,7 +136,6 @@ class DocProcessor:
           1. pdfplumber   → text-layer tables and paragraphs
           2. PyMuPDF      → extracts embedded images from each page
           3. For each image  → rule-based classifier decides OCR vs Vision
-        No vision API is used for classification — only for confirmed charts.
         """
         data = []
 
@@ -176,7 +175,7 @@ class DocProcessor:
                     with open(temp_path, "wb") as f:
                         f.write(image_bytes)
 
-                    # Route using rules — no vision model for classification
+                    # Route using rules
                     extracted = self._route_image(temp_path, source=f"PDF page {page_idx + 1}")
                     data.extend(extracted)
 
@@ -192,95 +191,52 @@ class DocProcessor:
     # ─── Standalone Image ─────────────────────────────────────────────────────
 
     def _process_image(self, path: str) -> List[Dict]:
-        """
-        Entry point for PNG/JPG/JPEG attachments.
-        Uses rule-based classifier — no vision API for the routing decision.
-        """
         return self._route_image(path, source="image attachment")
 
     # ─── Core Routing Logic ───────────────────────────────────────────────────
 
     def _route_image(self, path: str, source: str = "") -> List[Dict]:
         """
-        Rule-Based Router — Gemini Vision is NEVER called for classification.
-
-        Decision tree (pure OpenCV rules via ImageAnalyzer):
-          ┌─ CHART_GRAPH  ──────────────────────────► Gemini Vision
-          │
-          └─ TEXT_DOCUMENT (scanned invoice/table)
-               ├─ PaddleOCR available ──────────────► PaddleOCR (local, free)
-               │     └─ Output unintelligible? ──────► Gemini Vision (fallback only)
-               └─ PaddleOCR unavailable ────────────► Gemini Vision (fallback)
+        Rule-Based Router — Gemini Vision is ONLY called for CHART_GRAPH.
+        Zero cloud fallback for TEXT_DOCUMENT.
         """
-        # ── Step 1: Rule-based classification (zero API calls) ─────────────
         category = ImageAnalyzer.classify_locally(path)
         logger.info(f" [Router] {source} classified as: {category}")
 
-        # ── Step 2a: Charts & Graphs → Gemini Vision ───────────────────────
+        # ── Step 1: Charts & Graphs → Gemini Vision ───────────────────────
         if category == "CHART_GRAPH":
             logger.info(f" [Router] CHART_GRAPH confirmed by rules → Gemini Vision")
             return self.vision_engine.process_image_cognitively(path)
 
-        # ── Step 2b: Scanned text / invoice → PaddleOCR (local) ────────────
-        logger.info(f" [Router] TEXT_DOCUMENT confirmed by rules → PaddleOCR")
+        # ── Step 2: Scanned text / invoice → PaddleOCR (local) ────────────
+        logger.info(f" [Router] TEXT_DOCUMENT confirmed by rules → PaddleOCR (Strict Local)")
 
         if not self.ocr_engine:
-            logger.warning(" [Router] PaddleOCR unavailable → Gemini Vision fallback")
-            return self.vision_engine.process_image_cognitively(path)
+            logger.error(" [Router] PaddleOCR unavailable. Vision fallback is disabled.")
+            return [{"Raw_OCR_Text": "", "Data_Type": "OCR_FAILED", "Error": "Engine unavailable"}]
 
         # Enhance image quality before OCR
         cleaned_path = ImageAnalyzer.preprocess_for_ocr(path)
         try:
             result = self.ocr_engine.ocr(cleaned_path)
+            
+            # Assemble text from OCR lines
+            lines = []
+            if result and result[0]:
+                for line in result[0]:
+                    text = line[1][0].strip()
+                    if text:
+                        lines.append(text)
+            full_text = "\n".join(lines)
+            
+            logger.info(f" [Router] PaddleOCR finished — {len(lines)} lines extracted.")
+            return [{"Raw_OCR_Text": full_text, "Data_Type": "OCR_SCANNED"}]
+            
         except Exception as e:
-            logger.error(f" [OCR] PaddleOCR failed: {e} → Gemini Vision fallback")
-            return self.vision_engine.process_image_cognitively(path)
+            logger.error(f" [OCR] PaddleOCR failed: {e}. Skipping fallback.")
+            return [{"Raw_OCR_Text": "", "Data_Type": "OCR_FAILED", "Error": str(e)}]
         finally:
             if cleaned_path != path and os.path.exists(cleaned_path):
                 os.remove(cleaned_path)
 
-        # Assemble text from OCR lines
-        lines = []
-        if result and result[0]:
-            for line in result[0]:
-                text = line[1][0].strip()
-                if text:
-                    lines.append(text)
-        full_text = "\n".join(lines)
-
-        # ── Step 3: Quality check — escalate only if OCR output is garbage ──
-        is_garbage = self._is_ocr_garbage(full_text)
-        if is_garbage:
-            logger.warning(
-                f" [Router] OCR output unintelligible ({len(full_text)} chars) "
-                f"→ Gemini Vision fallback (last resort)"
-            )
-            return self.vision_engine.process_image_cognitively(path)
-
-        logger.info(f" [Router] PaddleOCR succeeded — {len(lines)} lines extracted.")
-        return [{"Raw_OCR_Text": full_text, "Data_Type": "OCR_SCANNED"}]
-
-    # ─── OCR Quality Check ────────────────────────────────────────────────────
-
-    @staticmethod
-    def _is_ocr_garbage(text: str) -> bool:
-        """
-        Pure rule-based quality check — no API calls.
-        Returns True (garbage) if the OCR output is clearly unusable.
-        Rules:
-          - Less than 15 meaningful characters
-          - More newlines than characters / 3 (extremely fragmented)
-          - All individual words are < 2 chars (symbol noise)
-        """
-        stripped = text.strip()
-        if len(stripped) < 15:
-            return True
-        words = [w for w in stripped.split() if w]
-        if not words:
-            return True
-        if all(len(w) < 2 for w in words):
-            return True
-        newline_ratio = stripped.count("\n") / max(len(stripped), 1)
-        if newline_ratio > 0.4:
-            return True
-        return False
+    # Note: _is_ocr_garbage logic removed to finalize local-only requirement
