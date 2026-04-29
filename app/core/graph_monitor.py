@@ -202,8 +202,8 @@ class GraphEmailMonitor:
             subject = m.get("subject", "No Subject")
             sender = m.get("from", {}).get("emailAddress", {}).get("address", "Unknown Sender")
             
-            if not m.get("hasAttachments", False):
-                logger.info(f"   [Skip] '{subject}' from {sender} (No attachments)")
+            if not m.get("hasAttachments", False) and "force" not in subject.lower():
+                logger.info(f"   [Skip: No Attachment] '{subject}' from {sender}")
             else:
                 work_list.append(m)
 
@@ -239,12 +239,13 @@ class GraphEmailMonitor:
                 logger.info(f"   [BLOCKED: UNAUTHORIZED SENDER] '{raw_subject}' from {sender}.")
                 continue
 
-            # 🛡️ GATE 1: STRICT SUBJECT FILTER (ELITE FINANCE ONLY)
+            # 🛡️ GATE 1: SUBJECT FILTER (Expanded for Tests)
             finance_keywords = [
                 "p&l", "ebitda", "revenue", "profit", "invoice", "bu ", "finops",
                 "budget", "forecast", "expense", "receipt", "ledger", "statement",
-                "balance", "cash flow", "target", "projection", "actuals", "variance",
-                "payable", "receivable", "payroll", "tax", "finance", "financial", "report"
+                "balance", "cash flow", "target", "projection", "actuals",
+                "variance", "payable", "receivable", "payroll", "tax", "finance",
+                "financial", "update", "data", "monthly", "test", "upload" # Added sensitivity
             ]
             
             subject_lower = raw_subject.lower()

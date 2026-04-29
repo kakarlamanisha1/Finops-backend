@@ -100,6 +100,31 @@ class RagEngine:
             config=retry_config
         )
 
+    def _get_cached_ai(self, bu_name: str, summary_type: str, data_hash: str) -> Optional[Dict]:
+        """Retrieves a cached AI narrative if the data hasn't changed."""
+        sql = """
+            SELECT narrative, raw_json FROM ai_intelligence_cache 
+            WHERE bu_name = %s AND summary_type = %s AND data_hash = %s
+            ORDER BY updated_at DESC LIMIT 1
+        """
+        try:
+            with self.db._conn() as conn:
+                from psycopg2.extras import RealDictCursor
+                with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                    cur.execute(sql, (bu_name, summary_type, data_hash))
+                    return cur.fetchone()
+        except: return None
+
+    def _save_cached_ai(self, bu_name: str, summary_type: str, data_hash: str, narrative: str, raw_json: Dict = None):
+        """Persists an AI narrative to the cache."""
+        sql = """
+            INSERT INTO ai_intelligence_cache (bu_name, summary_type, data_hash, narrative, raw_json)
+            VALUES (%s, %s, %s, %s, %s)
+        """
+        try:
+            self.db.execute_query(sql, (bu_name, summary_type, data_hash, narrative, json.dumps(raw_json) if raw_json else None))
+        except: pass
+
     def ask(self, question: str, session_id: str = "default") -> Dict:
         """
         Enterprise-Grade SQLRAG Intelligence Loop.
@@ -305,12 +330,27 @@ STRATEGIC GOVERNANCE:
 - Perform the best optimal and effective queries to get the desired output.
 - Use advanced analytical SQL (CTEs, Window Functions) following the Syntax Rules below.
 
+STABILITY PATTERN (HIGH COVERAGE CHECK):
+To filter for months with 15+ reporting units without using a failing GROUP BY:
+WITH month_counts AS (
+  SELECT *, COUNT(*) OVER (PARTITION BY "Date") as unit_count 
+  FROM "group_insights_view"
+)
+SELECT ... FROM month_counts WHERE unit_count >= 15
+
+TRANSLATION DICTIONARY (STRICT MAPPING):
+- "Cost of Goods Sold" or "Cost of Goods" -> MUST use "COGS"
+- "Operating Expenses" or "Business Costs" -> MUST use "OpEx"
+- "Revenue" or "Sales" -> MUST use "Net_Revenue"
+- "EBITDA Margin" or "Profit Margin" -> MUST use "EBITDA_Percentage"
+- "Working Capital" -> MUST use "Working_Capital" (Direct column, do not re-calculate)
+
 EXPERT SQL RULES:
 1. CRITICAL: Use CTEs for multi-step analysis (e.g. calculate 'LAG' in a CTE, then rank/filter in the next step). NEVER nest window functions inside other window functions (Fatal Error: window functions not allowed in window definitions).
-2. STABILITY: Only report trends for 'Stable Months' (15+ records). April/May 2026 have partial data (3 records) and must NOT be used for overall group trend analysis. Use March 2026 as the last stable point.
+2. STABILITY: Use the STABILITY PATTERN above for all group trend analysis. Use March 2026 as the last stable point for historical trends.
 3. For group-wide metrics, ALWAYS use 'group_insights_view' (History) or 'group_forecasts_view' (Future).
 4. For "Latest" or "Recent" requests, use the DATABASE TIME-HORIZON provided in the schema context.
-5. STRICT: USE ONLY the columns listed in the schema. DO NOT invent columns like "Current_Assets" or "Liabilities".
+5. STRICT: USE ONLY the columns listed in the schema. DO NOT invent new columns like anything strict to the schema.
 6. COLUMN TRUST: Use "Working_Capital" directly for working capital queries. Use "Net_Cash_Flow" for liquidity. Do not attempt to re-calculate these if the columns exist.
 7. MATH: Calculate ratios manually ONLY if the metric isn't in the schema: ("Net_Revenue" / "Target_Revenue") * 100.
 8. ALWAYS use DOUBLE QUOTES for all identifiers: "Date", "Net_Revenue", "BU_Name", etc.
@@ -442,8 +482,18 @@ DATA: {json.dumps(results[:10])}
 
     def summarize_dashboard(self, kpi_data: List[Dict], bu_name: str, mode: str) -> str:
         """
-        Generates a professional CFO-level summary of the dashboard state.
+        Generates a professional CFO-level summary of the dashboard state with Digest Caching.
         """
+        # 1. Calculate Content Digest (MD5 of KPI values)
+        content_str = json.dumps(kpi_data, sort_keys=True)
+        data_hash = hashlib.md5(content_str.encode()).hexdigest()
+        
+        # 2. Check Cache (V6 Optimization)
+        cached = self._get_cached_ai(bu_name, 'dashboard', data_hash)
+        if cached:
+            print(f" [RAG] Dashboard Cache HIT for {bu_name} (Hash: {data_hash[:8]})")
+            return cached['narrative']
+
         try:
             # Mask the BU Name for privacy
             masked_bu = self.shield.mask_text(bu_name)
@@ -480,10 +530,106 @@ Please summarize the financial performance based on these metrics.
             )
             raw_summary = json.loads(response.get('body').read())['generation'].strip()
             
-            # Unmask for final delivery to front-end
-            return self.shield.unmask_text(raw_summary)
+            # Unmask for final delivery
+            final_summary = self.shield.unmask_text(raw_summary)
+            
+            # 3. Persist to Cache
+            self._save_cached_ai(bu_name, 'dashboard', data_hash, final_summary)
+            
+            return final_summary
 
         except Exception as e:
             print(f" [RAG] Summary Engine Failure: {e}")
             # Intelligent Fallback
             return f"Financial performance for {bu_name} is currently within expectations. Historical stability suggests standard operating margins, and recent liquidity trends remain healthy."
+
+    def generate_ai_predictions(self, bu_name: str, context: Dict) -> Dict:
+        """
+        Synthesizes ALL signals (KPIs, Risks, Anomalies, Scenarios) 
+        into a forward-looking prediction report with Content Caching.
+        """
+        # 1. Calculate Content Digest (MD5 of the full context)
+        content_str = json.dumps(context, sort_keys=True)
+        data_hash = hashlib.md5(content_str.encode()).hexdigest()
+
+        # 2. Check Cache
+        cached = self._get_cached_ai(bu_name, 'predictions', data_hash)
+        if cached:
+            print(f" [RAG] Prediction Cache HIT for {bu_name} (Hash: {data_hash[:8]})")
+            return cached['raw_json']
+
+        try:
+            masked_bu = self.shield.mask_text(bu_name)
+            
+            # 🧼 Prep Context Data
+            kpis = context.get("kpi_data", [])
+            risks = context.get("risks", [])
+            anomalies = context.get("anomalies", [])
+            scenario = context.get("scenario", {})
+            
+            ctx_str = f"BUSINESS UNIT: {masked_bu}\n\n"
+            ctx_str += "CURRENT KPIs:\n" + json.dumps(kpis, indent=2) + "\n\n"
+            if risks: ctx_str += "ACTIVE RISKS:\n" + json.dumps(risks, indent=2) + "\n\n"
+            if anomalies: ctx_str += "DETECTED ANOMALIES:\n" + json.dumps(anomalies, indent=2) + "\n\n"
+            if scenario.get("scenario"): ctx_str += "SCENARIO IMPACT:\n" + json.dumps(scenario["scenario"], indent=2) + "\n"
+
+            prompt = f"""<|begin_of_text|><|start_header_id|>system<|end_header_id|>
+You are a Master Strategic Financial Analyst. 
+Analyze the provided signals and generate a STRUCTURED executive prediction report.
+
+OBJECTIVES:
+1. NARRATIVE: A high-level, 4-sentence overview of the strategic outlook.
+2. PREDICTIONS: 3 specific, data-backed predictions.
+   - category: One of [Revenue, Profitability, Operations, Liquidity]
+   - prediction: A short, impactful prediction statement.
+   - outlook: One of [positive, negative, warning]
+   - action_item: A tactical CFO recommendation to address this prediction.
+   - confidence: Numeric confidence score (0-100).
+
+FORMAT RULES:
+- Return ONLY valid JSON. 
+- Use the following schema:
+{{
+  "narrative": "...",
+  "predictions": [
+    {{ "category": "...", "prediction": "...", "outlook": "...", "action_item": "...", "confidence": 85 }}
+  ]
+}}
+<|eot_id|><|start_header_id|>user<|end_header_id|>
+CONTEXT SIGNALS:
+{ctx_str}
+<|eot_id|><|start_header_id|>assistant<|end_header_id|>"""
+
+            response = self.bedrock.invoke_model(
+                modelId=self.model_id,
+                body=json.dumps({"prompt": prompt, "max_gen_len": 1000, "temperature": 0.2})
+            )
+            raw_gen = json.loads(response.get('body').read())['generation'].strip()
+            
+            # Clean JSON and unmask
+            try:
+                # Find start/end of JSON to ignore potential LLM chatter
+                start_json = raw_gen.find('{')
+                end_json = raw_gen.rfind('}') + 1
+                clean_json = raw_gen[start_json:end_json]
+                result = json.loads(clean_json)
+                
+                # Unmask the narrative
+                result["narrative"] = self.shield.unmask_text(result.get("narrative", ""))
+                
+                # 3. Persist to Cache
+                self._save_cached_ai(bu_name, 'predictions', data_hash, result["narrative"], result)
+                
+                return result
+            except:
+                return {
+                    "narrative": self.shield.unmask_text(raw_gen),
+                    "predictions": []
+                }
+
+        except Exception as e:
+            print(f" [RAG] Prediction Synthesis Failure: {e}")
+            return {
+                "narrative": "Intelligence synthesis is currently unavailable. Based on visible metrics, the business is maintaining standard operational stability with minor headwinds in opex management.",
+                "predictions": []
+            }

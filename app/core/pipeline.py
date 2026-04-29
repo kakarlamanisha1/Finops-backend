@@ -1,7 +1,9 @@
 import re
 import pandas as pd
 import os
+import json
 import logging
+from datetime import datetime
 from app.database.db_manager import DatabaseManager
 from app.core.intelligence_engine import IntelligenceEngine
 from app.core.doc_processor import DocProcessor
@@ -17,269 +19,310 @@ class FinancialPipeline:
         # Elite Adaptive Schema: Enterprise Variations for Golden Schema Mapping
         self.adaptive_schema = {
             'Date': ['date', 'invoice date', 'period', 'month', 'transaction date', 'billing date'],
-            'BU_ID': ['bu id', 'dept id', 'store code', 'branch code'], # MUST be above BU_Name to prevent 'bu' matching first
-            'BU_Name': ['bu', 'business unit', 'department', 'dept', 'branch', 'store', 'entity'],
+            'BU_ID': ['bu id', 'dept id', 'store code', 'branch code'],
+            'BU_Name': ['bu', 'business unit', 'department', 'dept', 'branch', 'store', 'entity', 'company code', 'company'],
             
-            # Specialized fields MUST come before General fields (Net_Revenue / OpEx)
-            'Target_Revenue': ['target', 'budget', 'planned revenue', 'expected sales', 'forecast', 'revenue target', 'target revenue', 'sales target'],
+            'Target_Revenue': ['target', 'budget', 'planned revenue', 'expected sales', 'forecast'],
             'Travel_Exp': ['travel', 't&e', 'entertainment', 'flights', 'hotels'],
             'Fixed_Cost': ['fixed cost', 'rent', 'salary', 'insurance'],
             'Variable_Cost': ['variable cost', 'commission', 'utilities'],
             
-            'Net_Revenue': ['revenue', 'total sales', 'invoice amount', 'gross income', 'total payable', 'net sales', 'amount', 'total'],
+            'Net_Revenue': ['revenue', 'total sales', 'invoice amount', 'gross income', 'total payable', 'net sales', 'amount', 'total', 'amount due', 'balance', 'receipts', 'daily receipts'],
             'COGS': ['cogs', 'cost of goods', 'materials', 'direct cost'],
             'OpEx': ['opex', 'operating expense', 'expenses', 'amount payable', 'billed', 'costs', 'administrative'],
             
-            'Receivables': ['receivables', 'ar', 'accounts receivable', 'unpaid', 'due'],
-            'Payables': ['payables', 'ap', 'accounts payable', 'owed'],
+            'Receivables': ['receivables', 'ar', 'accounts receivable', 'unpaid', 'due', 'amount due', 'balance'],
+            'Payables': ['payables', 'ap', 'accounts payable', 'owed', 'bill amount'],
             'Inventory': ['inventory', 'stock', 'goods'],
             'Cash_Inflow': ['inflow', 'received', 'cash in', 'payments collected'],
             'Cash_Outflow': ['outflow', 'paid', 'cash out', 'disbursements']
         }
 
-    def _parse_unstructured_text(self, text: str, source_file: str = "") -> dict:
-        """Extracts financial values from raw text via regex patterns."""
-        rec = {}
-        # 1. Date Extraction
-        date_patterns = [
-            r'(?i)(?:Date paid|Invoice Date|Date|Period|As of)[:\s]+([A-Za-z0-9, ]+)',
-            r'(\d{1,2}[/-]\d{1,2}[/-]\d{2,4})',
-            r'(\d{4}-\d{2}-\d{2})'
-        ]
-        for pat in date_patterns:
-            m = re.search(pat, text)
-            if m:
-                rec['Date'] = m.group(1).strip()
-                break
+    def _clean_for_json(self, data):
+        """Converts Timestamps and complex objects to strings for JSON serialization."""
+        if isinstance(data, dict):
+            return {str(k): self._clean_for_json(v) for k, v in data.items()}
+        elif isinstance(data, list):
+            return [self._clean_for_json(v) for v in data]
+        elif hasattr(data, 'isoformat'):
+            return data.isoformat()
+        elif pd.isna(data):
+            return None
+        return data
 
-        # 2. Monetary Extraction
-        amount_patterns = [
-            (r'(?i)(?:Amount paid|Total|Subtotal|Revenue|Gross Income)[:\s]+\$?([\d,]+\.?\d*)', 'Net_Revenue'),
-            (r'(?i)(?:COGS|Cost of Goods|Direct Cost|Materials)[:\s]+\$?([\d,]+\.?\d*)', 'COGS'),
-            (r'(?i)(?:OpEx|Admin|Expenses|Mktg)[:\s]+\$?([\d,]+\.?\d*)', 'OpEx'),
-            (r'(?i)(?:Travel|T&E)[:\s]+\$?([\d,]+\.?\d*)', 'Travel_Exp'),
-            (r'(?i)(?:Target|Budget)[:\s]+\$?([\d,]+\.?\d*)', 'Target_Revenue')
-        ]
-        for pat, field in amount_patterns:
-            if field not in rec:
-                m = re.search(pat, text)
-                if m:
-                    try:
-                        rec[field] = float(m.group(1).replace(',', ''))
-                    except: pass
-
-        # ── 3. BU / Entity Detection ─────────────────────────────────────────
-        bu_match = re.search(
-            r'(?:Department|Business Unit|BU|Entity|Branch|Store)[:\s]+([A-Za-z0-9_ -]+)',
-            text, re.IGNORECASE
-        )
-        rec['BU_Name'] = bu_match.group(1).strip() if bu_match else 'FinSight_General'
-
-        # ── 4. Source metadata ────────────────────────────────────────────────
-        rec['_source_file'] = source_file
-        return rec
-
-    def _map_columns(self, raw_columns: list) -> dict:
-        """Improved fuzzy column mapping."""
-        mapping = {}
-        for raw_col in raw_columns:
-            clean_col = str(raw_col).lower().replace('_', ' ').strip()
-            clean_col = ' '.join(clean_col.split())
+    def _safe_num(self, val):
+        """Robust numeric conversion with CFO-grade guardrails."""
+        try:
+            if val is None: return 0.0
+            if isinstance(val, (int, float)): 
+                num = float(val)
+            else:
+                # Remove currency symbols, commas, and whitespace
+                clean = re.sub(r'[^\d.-]', '', str(val))
+                num = float(clean) if clean else 0.0
             
-            # Exact Match First
-            matched = False
-            for target, synonyms in self.adaptive_schema.items():
-                if clean_col == target.lower() or any(clean_col == syn for syn in synonyms):
-                    mapping[raw_col] = target
-                    print(f" [ETL] Matched: '{raw_col}' → {target}")
-                    matched = True
-                    break
-            # If no match but it already perfectly matches our schema by name
-            if not matched and raw_col in self.adaptive_schema.keys():
-                mapping[raw_col] = raw_col
-                print(f" [ETL] Direct Match: '{raw_col}'")
-        return mapping
+            # GUARDRAIL: Prevent Numeric Overflow (Postgres NUMERIC(18,2) limit)
+            # Cap at 1 quadrillion - 1 (10^15 - 1)
+            MAX_VAL = 999_999_999_999_999.0
+            if num > MAX_VAL:
+                logger.warning(f" [V6 Guardrail] Value {num} exceeds limit. Capping at {MAX_VAL}")
+                return MAX_VAL
+            if num < -MAX_VAL:
+                return -MAX_VAL
+                
+            return round(num, 2)
+        except:
+            return 0.0
 
-    def refine_data(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Advanced Refinement: Handles multi-BU collation and schema enforcement."""
-        col_map = self._map_columns(df.columns)
-        df = df.rename(columns=col_map)
+    def _detect_module(self, df: pd.DataFrame, file_path: str = "") -> str:
+        name = os.path.basename(file_path).lower() if file_path else ""
+        cols = " ".join([str(c).lower() for c in df.columns])
+
+        if "target" in name or "target_revenue" in cols:
+            return "TARGET"
+        elif "ar" in name or "invoice" in cols:
+            return "AR"
+        elif "ap" in name or "vendor" in cols:
+            return "AP"
+        elif "cash" in name or "transaction_type" in cols:
+            return "CASH"
+        elif "gl" in name or "account_name" in cols:
+            return "GL"
+        else:
+            return "GL"
+
+    def _ensure_metadata(self, df: pd.DataFrame, file_path: str = None) -> pd.DataFrame:
+        """Ensures Date and BU identifiers exist via smart fallback and filename hints."""
+        # 1. Date Detection & NaN Hardening
+        date_cols = ["date", "invoice date", "transaction date", "period", "billing date"]
+        found_date = False
+        for c in df.columns:
+            if str(c).lower() in date_cols:
+                df["Date"] = pd.to_datetime(df[c], errors='coerce').dt.strftime('%Y-%m-%d')
+                # Fix NaTs/NaNs in Date column
+                df["Date"] = df["Date"].fillna(datetime.now().strftime('%Y-%m-%d'))
+                found_date = True
+                break
+        if not found_date:
+            df["Date"] = datetime.now().strftime('%Y-%m-%d')
+
+        # 2. BU Detection (Zamil Fallback + Filename Hinting)
+        bu_cols = ["bu_name", "bu", "business unit", "company code", "company", "entity"]
+        found_bu = False
+        for c in df.columns:
+            if str(c).lower() in bu_cols:
+                df["BU_Name"] = df[c].astype(str).str.strip()
+                # Remove common empty placeholders
+                df["BU_Name"] = df["BU_Name"].replace(["nan", "None", "", "N/A"], None)
+                found_bu = True
+                break
         
-        # Combine duplicated columns by taking the first non-null value per row
-        # This prevents data loss if e.g. 'Revenue' and 'Total Sales' both exist and map to 'Net_Revenue'
-        df = df.T.groupby(level=0).first().T
+        # Filename Hinting: If BU is still missing, look at the file path
+        if (not found_bu or df["BU_Name"].isnull().all()) and file_path:
+            fname = os.path.basename(file_path).lower()
+            if "steel" in fname: df["BU_Name"] = "Zamil Steel"
+            elif "concrete" in fname: df["BU_Name"] = "Zamil Concrete"
+            elif "glass" in fname: df["BU_Name"] = "Zamil Glass"
+            else: df["BU_Name"] = "Zamil_Management"
+        elif not found_bu:
+            df["BU_Name"] = "Zamil_Management"
+            
+        df["BU_Name"] = df["BU_Name"].fillna("Zamil_Management")
 
-        defaults = {
-            'Date': '2026-01-01', 'BU_ID': 'N/A', 'BU_Name': 'Global_Ingestion',
-            'Net_Revenue': 0.0, 'Target_Revenue': 0.0, 'Forecast_Revenue': 0.0,
-            'COGS': 0.0, 'OpEx': 0.0, 'Travel_Exp': 0.0,
-            'Cash_Inflow': 0.0, 'Cash_Outflow': 0.0, 'Receivables': 0.0, 'Payables': 0.0, 'Inventory': 0.0
-        }
-        for col, default in defaults.items():
-            if col not in df.columns:
-                df[col] = default
+        return df
 
-        # Clean Identifiers
-        for col in ['BU_ID', 'BU_Name']:
-            df[col] = df[col].astype(str).str.strip().replace(['nan', 'None', '', '0', '0.0'], 'Global_Ingestion')
+    # --- Modular Transformers ---
 
-        # Temporal Normalization
-        df['Date'] = pd.to_datetime(df['Date'], errors='coerce').dt.strftime('%Y-%m-%d').fillna('2026-01-01')
+    def transform_target(self, df: pd.DataFrame, source_file: str) -> list:
+        records = []
+        for _, r in df.iterrows():
+            # Monthly targets, assuming Date is the start of the month
+            records.append({
+                "bu_id": r.get("BU_Name", "Zamil_Management"),
+                "date": r.get("Date"),
+                "target_revenue": self._safe_num(r.get("Target_Revenue")),
+                "target_ebitda": self._safe_num(r.get("Target_EBITDA")),
+                "target_cash": self._safe_num(r.get("Target_Cash"))
+            })
+        return records
 
-        # Numeric Extraction
-        numeric_cols = [
-            'Net_Revenue', 'Target_Revenue', 'Forecast_Revenue', 'COGS', 'OpEx', 'Travel_Exp',
-            'Cash_Inflow', 'Cash_Outflow', 'Receivables', 'Payables', 'Inventory'
-        ]
-        for col in numeric_cols:
-            extracted = df[col].astype(str).str.extract(r'([-+]?[0-9,]+(?:\.[0-9]+)?)')[0]
-            extracted = extracted.str.replace(',', '', regex=False)
-            df[col] = pd.to_numeric(extracted, errors='coerce').fillna(0.0)
+    def transform_ar(self, df: pd.DataFrame, source_file: str) -> list:
+        records = []
+        for _, r in df.iterrows():
+            records.append({
+                "bu_id": r.get("BU_Name", "Zamil_Management"),
+                "invoice_number": str(r.get("Invoice No") or r.get("Invoice Number") or r.get("invoice_number", "N/A")),
+                "customer_name": str(r.get("Customer Name") or r.get("Customer", "Unknown")),
+                "date": r.get("Date"),
+                "amount": self._safe_num(r.get("Amount") or r.get("Amount Due") or r.get("Balance")),
+                "status": str(r.get("Status", "PENDING")).upper(),
+                "extra_data": json.dumps(self._clean_for_json({k: v for k, v in r.items() if k not in ["BU_Name", "Date", "Amount", "Status"]}))
+            })
+        return records
 
-        # SECURITY FIX: Use Date + BU_ID + BU_Name to prevent over-dropping duplicates
-        # This ensures multiple BUs with the same date are PRESERVED.
-        df = df.drop_duplicates(subset=['Date', 'BU_ID', 'BU_Name'], keep='last')
+    def transform_cash(self, df: pd.DataFrame, source_file: str) -> list:
+        records = []
+        for _, r in df.iterrows():
+            records.append({
+                "bu_id": r.get("BU_Name", "Zamil_Management"),
+                "date": r.get("Date"),
+                "amount": self._safe_num(r.get("Receipts (USD)") or r.get("Amount") or r.get("Total")),
+                "transaction_type": str(r.get("Transaction_Type", "INFLOW" if self._safe_num(r.get("Receipts (USD)")) > 0 else "OUTFLOW")).upper(),
+                "description": str(r.get("Bank Name") or r.get("Description", "Bank Transaction")),
+                "extra_data": json.dumps(self._clean_for_json({k: v for k, v in r.items() if k not in ["BU_Name", "Date", "Amount"]}))
+            })
+        return records
 
-        GOLDEN_COLUMNS = [
-            'Date', 'BU_ID', 'BU_Name', 'Net_Revenue', 'Target_Revenue', 'Forecast_Revenue',
-            'COGS', 'OpEx', 'Travel_Exp', 'Cash_Inflow', 'Cash_Outflow', 'Receivables', 'Payables', 'Inventory'
-        ]
-        return df[[c for c in GOLDEN_COLUMNS if c in df.columns]]
+    def transform_ap(self, df: pd.DataFrame, source_file: str) -> list:
+        records = []
+        for _, r in df.iterrows():
+            records.append({
+                "bu_id": r.get("BU_Name", "Zamil_Management"),
+                "bill_number": str(r.get("Bill No") or r.get("Bill Number") or "N/A"),
+                "vendor_name": str(r.get("Vendor Name") or r.get("Vendor", "Unknown")),
+                "date": r.get("Date"),
+                "amount": self._safe_num(r.get("Amount")),
+                "status": str(r.get("Status", "PENDING")).upper(),
+                "extra_data": json.dumps(self._clean_for_json({k: v for k, v in r.items() if k not in ["BU_Name", "Date", "Amount"]}))
+            })
+        return records
+
+    def transform_gl(self, df: pd.DataFrame, source_file: str) -> list:
+        records = []
+        for _, r in df.iterrows():
+            records.append({
+                "bu_id": r.get("BU_Name", "Zamil_Management"),
+                "date": r.get("Date"),
+                "account_code": str(r.get("Account Code") or "REV_100"),
+                "account_name": str(r.get("Account Name") or "Revenue"),
+                "amount": self._safe_num(r.get("Net_Revenue") or r.get("Amount")),
+                "entry_type": str(r.get("Entry_Type", "CREDIT" if self._safe_num(r.get("Net_Revenue")) > 0 else "DEBIT")).upper(),
+                "description": "GL Entry from " + source_file,
+                "extra_data": json.dumps(self._clean_for_json({k: v for k, v in r.items() if k not in ["BU_Name", "Date", "Amount"]}))
+            })
+        return records
 
     def run(self, file_path: str) -> dict:
-        """End-to-End ingestion with multimodal support."""
+        """End-to-End ingestion with Multi-Tab Adaptive Routing."""
         if not os.path.exists(file_path): raise FileNotFoundError(file_path)
 
         raw_data = self.processor.process(file_path)
         if not raw_data: return {"total": 0, "bus": []}
 
-        all_records = []
-        for rec in raw_data:
-            text = rec.get('Raw_PDF_Text') or rec.get('Raw_OCR_Text')
-            if text:
-                parsed = self._parse_unstructured_text(text, source_file=rec.get('_source_file', ''))
-                
-                # Retire Gate 4: Now accept ANY record with a core metric
-                if any(parsed.get(f) for f in ['Net_Revenue', 'COGS', 'OpEx']):
-                    all_records.append(parsed)
+        full_df = pd.DataFrame(raw_data)
+        
+        # Determine if we have multi-tab data
+        sheets = full_df["Sheet_Name"].unique() if "Sheet_Name" in full_df.columns else ["default"]
+        
+        results = {"total": 0, "bus": set(), "modules": set()}
+        
+        for sheet in sheets:
+            # Filter data for this specific sheet/tab
+            if sheet == "default":
+                df = full_df.copy()
             else:
-                all_records.append(rec)
+                df = full_df[full_df["Sheet_Name"] == sheet].copy()
+            
+            if df.empty: continue
+            
+            df = self._ensure_metadata(df, file_path)
+            module = self._detect_module(df, file_path)
+            results["modules"].add(module)
+            print(f" [V6 Router] Tab '{sheet}' -> Detected Module: {module}")
 
-        if not all_records: return {"total": 0, "bus": []}
+            # Transform and Route
+            updated_bus = list(df["BU_Name"].unique())
+            results["bus"].update(updated_bus)
+            results["total"] += len(df)
 
-        df = pd.DataFrame(all_records)
-        df = self.refine_data(df)
+            if module == "TARGET":
+                records = self.transform_target(df, file_path)
+                db.upsert_targets(records)
+            elif module == "AR":
+                records = self.transform_ar(df, file_path)
+                db.upsert_ar(records)
+            elif module == "AP":
+                records = self.transform_ap(df, file_path)
+                db.upsert_ap(records)
+            elif module == "CASH":
+                records = self.transform_cash(df, file_path)
+                db.upsert_cash(records)
+            else:
+                records = self.transform_gl(df, file_path)
+                db.upsert_gl(records)
 
-        total = 0
-        updated_bus = []
-        for bu_name, group_df in df.groupby('BU_Name'):
-            bu_name = str(bu_name).strip()
-            if not bu_name or bu_name.lower() in ('nan', 'global_ingestion', '0'):
-                bu_name = 'FinSight_General'
+        # 4. Global Analysis (Once per unique BU after all tabs are consolidated)
+        if module != "TARGET":
+            for bu in results["bus"]:
+                try:
+                    self.analyse_business(bu)
+                except Exception as e:
+                    print(f" [V6 Engine] Analysis failed for '{bu}': {e}")
 
-            records = group_df.to_dict(orient='records')
-            db.upsert_raw(bu_name, records)
-            total += len(records)
-            updated_bus.append(bu_name)
+        return {"total": results["total"], "bus": list(results["bus"]), "modules": list(results["modules"])}
 
-        return {"total": total, "bus": list(set(updated_bus))}
-
-    # ─── Email Two-Stage Ingestion ────────────────────────────────────────────
+    def _map_columns(self, raw_columns: list) -> dict:
+        """Fuzzy column mapping for summary reports."""
+        mapping = {}
+        for raw_col in raw_columns:
+            clean_col = str(raw_col).lower().replace('_', ' ').strip()
+            for target, synonyms in self.adaptive_schema.items():
+                if clean_col == target.lower() or any(clean_col == syn for syn in synonyms):
+                    mapping[raw_col] = target
+                    break
+        return mapping
 
     def ingest_raw_records(self, raw_data: list) -> dict:
         """
         STAGE 1 (Email Entry Point):
-        Accepts raw extracted records (from DocProcessor), stores them ALL
-        in Zamil_General_raw first, then auto-routes to per-BU tables.
+        Accepts raw extracted records (from DocProcessor), applies V6 Smart Routing.
         """
         if not raw_data:
             return {"total": 0, "bus": []}
 
-        # Step A: Build structured DataFrame
-        structured = []
-        for rec in raw_data:
-            raw_text = rec.get('Raw_PDF_Text') or rec.get('Raw_OCR_Text')
-            if raw_text:
-                parsed = self._parse_unstructured_text(raw_text, rec.get('_source_file', ''))
-                if parsed.get('Net_Revenue') or parsed.get('COGS') or parsed.get('OpEx'):
-                    structured.append(parsed)
-            else:
-                structured.append(rec)
+        # 1. Prepare Data
+        df = pd.DataFrame(raw_data)
+        source = raw_data[0].get("_source_file", "email_attachment") if raw_data else "email_attachment"
+        df = self._ensure_metadata(df, source)
+        
+        # 2. Module Detection
+        module = self._detect_module(df, source)
+        print(f" [V6 Email] Detected Module: {module} from Email payload ({source})")
 
-        if not structured:
-            return {"total": 0, "bus": []}
+        # 3. Transform and Route
+        updated_bus = list(df["BU_Name"].unique())
+        if module == "TARGET":
+            records = self.transform_target(df, "email_ingestion")
+            db.upsert_targets(records)
+        elif module == "AR":
+            records = self.transform_ar(df, "email_ingestion")
+            db.upsert_ar(records)
+        elif module == "AP":
+            records = self.transform_ap(df, "email_ingestion")
+            db.upsert_ap(records)
+        elif module == "CASH":
+            records = self.transform_cash(df, "email_ingestion")
+            db.upsert_cash(records)
+        else:
+            records = self.transform_gl(df, "email_ingestion")
+            db.upsert_gl(records)
 
-        df = pd.DataFrame(structured)
-        df = self.refine_data(df)
+        # 4. Global Analysis
+        if module != "TARGET":
+            for bu in updated_bus:
+                try:
+                    self.analyse_business(bu)
+                except Exception as e:
+                    print(f" [V6 Engine] Analysis failed for '{bu}': {e}")
 
-        # Step B: ALWAYS dump everything into Zamil_General first (inbox/staging table)
-        all_records = df.to_dict(orient='records')
-        print(f" [Email] Staging {len(all_records)} records into 'FinSight_General_raw' (inbox)...")
-        db.upsert_raw('FinSight_General', all_records)
-
-        # Step C: Route to per-BU tables
-        return self.route_from_general(df)
-
-    def route_from_general(self, df: pd.DataFrame = None) -> dict:
-        """
-        STAGE 2 (Auto-Router):
-        Reads Zamil_General_raw (or an existing DataFrame), groups by BU_Name,
-        and routes each group to its correct {bu_name}_raw table.
-        Then triggers Intelligence Engine analysis per BU.
-        """
-        if df is None:
-            # Pull directly from the general inbox table
-            raw = db.fetch_raw('FinSight_General')
-            if not raw:
-                print(" [Router] Zamil_General_raw is empty — nothing to route.")
-                return {"total": 0, "bus": []}
-            df = pd.DataFrame(raw)
-
-        total = 0
-        updated_bus = []
-
-        for bu_name, group_df in df.groupby('BU_Name'):
-            bu_name = str(bu_name).strip()
-            # Skip generic placeholder rows — they live in General only
-            if not bu_name or bu_name.lower() in ('nan', 'global_ingestion', 'finsight_general', '0'):
-                continue
-
-            records = group_df.to_dict(orient='records')
-            print(f" [Router] BU='{bu_name}' → Routing {len(records)} records to '{bu_name}_raw'...")
-            db.upsert_raw(bu_name, records)
-            total += len(records)
-            updated_bus.append(bu_name)
-
-        # Run Intelligence analysis for every BU that received data
-        for bu in set(updated_bus):
-            try:
-                print(f" [Router] Triggering analysis for '{bu}'...")
-                self.analyse_business(bu)
-            except Exception as e:
-                print(f" [Router] ⚠ Analysis failed for '{bu}': {e}")
-
-        print(f" [Router] ✓ Routing complete. {total} records → {list(set(updated_bus))}")
-        return {"total": total, "bus": list(set(updated_bus))}
-
-    # ─── Analyse ─────────────────────────────────────────────────────────────
+        return {"total": len(df), "bus": updated_bus, "module": module}
 
     def analyse_business(self, bu_name: str) -> int:
-        raw_data = db.fetch_raw(bu_name)
-        if not raw_data: raise ValueError(f"No data for '{bu_name}'")
         engine = IntelligenceEngine(bu_name)
-        engine.process_insights(pd.DataFrame(raw_data))
-        return len(raw_data)
-
-        return len(df)
-
-    # ─── List ─────────────────────────────────────────────────────────────────
+        num_records = engine.process_insights()
+        print(f" [OK] Intelligence Analysis Complete for '{bu_name}'.")
+        return num_records
 
     def list_available_bus(self) -> list:
-        """Lists all BUs that have raw data (can be analysed). Excludes internal units."""
         all_bus = db.list_bus()
-        return [bu for bu in all_bus if bu.lower() not in ('finsight_general', 'global_ingestion')]
-
-    def list_analysed_bus(self) -> list:
-        """Lists all BUs that have completed insights. Excludes internal units."""
-        all_bus = db.list_analysed_bus()
         return [bu for bu in all_bus if bu.lower() not in ('finsight_general', 'global_ingestion')]

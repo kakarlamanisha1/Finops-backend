@@ -1,41 +1,19 @@
 import os
 import pandas as pd
-import pdfplumber
-import docx
-import fitz  # PyMuPDF
-from PIL import Image
-from paddleocr import PaddleOCR
-import json
 import logging
 import warnings
-import re
 from typing import List, Dict
 
 # --- SILENCE THE NOISE ---
-os.environ['GLOG_minloglevel'] = '3'
-os.environ['PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK'] = 'True'
-os.environ['GRPC_VERBOSITY'] = 'ERROR'
 warnings.filterwarnings("ignore")
-
-logging.getLogger("ppocr").setLevel(logging.ERROR)
-logging.getLogger("paddlex").setLevel(logging.ERROR)
-logging.getLogger("paddle").setLevel(logging.ERROR)
-
-from app.core.vision_engine import VisionEngine
-from app.core.image_analyzer import ImageAnalyzer
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("DocProcessor")
 
-
 class DocProcessor:
     """
-    Cognitive Extraction Engine — Rule-Based Routing.
-
-    Classification Policy (NO vision API for classification):
-      - Rule-based OpenCV classifier (ImageAnalyzer.classify_locally) decides routing.
-      - TEXT / SCAN   → PaddleOCR (local, free) [STRICT: NO CLOUD FALLBACK]
-      - CHART / GRAPH → Gemini Vision (cloud, only when confirmed by rules)
+    Lean Cognitive Extraction Engine — Focus on Structured Data (Excel/CSV).
+    OCR and Vision components removed for performance.
     """
     _instance = None
 
@@ -53,26 +31,8 @@ class DocProcessor:
             '.xlsx': self._process_excel,
             '.xls':  self._process_excel,
             '.csv':  self._process_csv,
-            '.pdf':  self._process_pdf,
-            '.docx': self._process_word,
-            '.png':  self._process_image,
-            '.jpg':  self._process_image,
-            '.jpeg': self._process_image,
         }
 
-        # PaddleOCR — used for all text/invoice/scanned document images
-        try:
-            self.ocr_engine = PaddleOCR(use_angle_cls=True, lang='en', enable_mkldnn=False)
-            logger.debug(" [DocProcessor] PaddleOCR initialized successfully.")
-        except Exception as e:
-            self.ocr_engine = None
-            logger.warning(f" [!] PaddleOCR init failed: {e}. Local text processing unavailable.")
-
-        # Gemini Vision — used ONLY for confirmed charts/graphs
-        self.vision_engine = VisionEngine()
-
-        self.temp_img_dir = "data/temp_images"
-        os.makedirs(self.temp_img_dir, exist_ok=True)
         self._initialized = True
 
     # ─── Public Entry Point ───────────────────────────────────────────────────
@@ -87,7 +47,7 @@ class DocProcessor:
         fn  = self.supported_extensions.get(ext)
 
         if not fn:
-            logger.warning(f"Unsupported format: {ext} — {file_path}")
+            logger.warning(f"Unsupported format: {ext} — {file_path}. (OCR/PDF disabled)")
             return []
 
         try:
@@ -104,7 +64,28 @@ class DocProcessor:
     # ─── Excel / CSV ──────────────────────────────────────────────────────────
 
     def _process_excel(self, path: str) -> List[Dict]:
-        return pd.read_excel(path).to_dict(orient='records')
+        """Reads ALL sheets from an Excel file and tags records with sheet names."""
+        all_data = []
+        try:
+            # Read all sheets as a dictionary of DataFrames
+            sheets_dict = pd.read_excel(path, sheet_name=None)
+            for sheet_name, df in sheets_dict.items():
+                if df.empty:
+                    continue
+                # Tag records with sheet name for adaptive routing context
+                records = df.to_dict(orient='records')
+                for rec in records:
+                    rec['Sheet_Name'] = sheet_name
+                all_data.extend(records)
+            return all_data
+        except Exception as e:
+            logger.error(f" [Excel] Error reading sheets from {path}: {e}")
+            # Fallback to first sheet
+            try:
+                df = pd.read_excel(path)
+                return df.to_dict(orient='records')
+            except:
+                return []
 
     def _process_csv(self, path: str) -> List[Dict]:
         try:
@@ -112,131 +93,3 @@ class DocProcessor:
         except UnicodeDecodeError:
             df = pd.read_csv(path, encoding='latin1')
         return df.to_dict(orient='records')
-
-    # ─── Word ─────────────────────────────────────────────────────────────────
-
-    def _process_word(self, path: str) -> List[Dict]:
-        doc  = docx.Document(path)
-        data = []
-        for table in doc.tables:
-            headers = [c.text.strip() for c in table.rows[0].cells]
-            for row in table.rows[1:]:
-                data.append(dict(zip(headers, [c.text.strip() for c in row.cells])))
-        if not data:
-            text = "\n".join(p.text for p in doc.paragraphs)
-            if text.strip():
-                data.append({"Raw_Word_Content": text})
-        return data
-
-    # ─── PDF ──────────────────────────────────────────────────────────────────
-
-    def _process_pdf(self, path: str) -> List[Dict]:
-        """
-        3-stage PDF extraction:
-          1. pdfplumber   → text-layer tables and paragraphs
-          2. PyMuPDF      → extracts embedded images from each page
-          3. For each image  → rule-based classifier decides OCR vs Vision
-        """
-        data = []
-
-        # ── Stage 1: Text layer (works for digital / native PDFs) ─────────────
-        with pdfplumber.open(path) as pdf:
-            for i, page in enumerate(pdf.pages):
-                tables = page.extract_tables()
-                if tables:
-                    for table in tables:
-                        if not table or len(table) < 2:
-                            continue
-                        headers = [str(h or '').strip() for h in table[0]]
-                        for row in table[1:]:
-                            data.append(dict(zip(headers, [str(c or '').strip() for c in row])))
-                else:
-                    text = page.extract_text()
-                    if text and text.strip():
-                        data.append({"Raw_PDF_Text": text.strip(), "Page": i + 1})
-
-        # ── Stage 2 & 3: Embedded image extraction with rule-based routing ────
-        try:
-            doc = fitz.open(path)
-            for page_idx in range(len(doc)):
-                page      = doc[page_idx]
-                img_list  = page.get_images(full=True)
-
-                for img_idx, img in enumerate(img_list):
-                    xref         = img[0]
-                    base_image   = doc.extract_image(xref)
-                    image_bytes  = base_image["image"]
-                    ext          = base_image["ext"]
-
-                    temp_path = os.path.join(
-                        self.temp_img_dir,
-                        f"pdf_p{page_idx}_i{img_idx}.{ext}"
-                    )
-                    with open(temp_path, "wb") as f:
-                        f.write(image_bytes)
-
-                    # Route using rules
-                    extracted = self._route_image(temp_path, source=f"PDF page {page_idx + 1}")
-                    data.extend(extracted)
-
-                    if os.path.exists(temp_path):
-                        os.remove(temp_path)
-
-            doc.close()
-        except Exception as e:
-            logger.error(f" [PDF Image] Extraction error: {e}")
-
-        return data
-
-    # ─── Standalone Image ─────────────────────────────────────────────────────
-
-    def _process_image(self, path: str) -> List[Dict]:
-        return self._route_image(path, source="image attachment")
-
-    # ─── Core Routing Logic ───────────────────────────────────────────────────
-
-    def _route_image(self, path: str, source: str = "") -> List[Dict]:
-        """
-        Rule-Based Router — Gemini Vision is ONLY called for CHART_GRAPH.
-        Zero cloud fallback for TEXT_DOCUMENT.
-        """
-        category = ImageAnalyzer.classify_locally(path)
-        logger.info(f" [Router] {source} classified as: {category}")
-
-        # ── Step 1: Charts & Graphs → Gemini Vision ───────────────────────
-        if category == "CHART_GRAPH":
-            logger.info(f" [Router] CHART_GRAPH confirmed by rules → Gemini Vision")
-            return self.vision_engine.process_image_cognitively(path)
-
-        # ── Step 2: Scanned text / invoice → PaddleOCR (local) ────────────
-        logger.info(f" [Router] TEXT_DOCUMENT confirmed by rules → PaddleOCR (Strict Local)")
-
-        if not self.ocr_engine:
-            logger.error(" [Router] PaddleOCR unavailable. Vision fallback is disabled.")
-            return [{"Raw_OCR_Text": "", "Data_Type": "OCR_FAILED", "Error": "Engine unavailable"}]
-
-        # Enhance image quality before OCR
-        cleaned_path = ImageAnalyzer.preprocess_for_ocr(path)
-        try:
-            result = self.ocr_engine.ocr(cleaned_path)
-            
-            # Assemble text from OCR lines
-            lines = []
-            if result and result[0]:
-                for line in result[0]:
-                    text = line[1][0].strip()
-                    if text:
-                        lines.append(text)
-            full_text = "\n".join(lines)
-            
-            logger.info(f" [Router] PaddleOCR finished — {len(lines)} lines extracted.")
-            return [{"Raw_OCR_Text": full_text, "Data_Type": "OCR_SCANNED"}]
-            
-        except Exception as e:
-            logger.error(f" [OCR] PaddleOCR failed: {e}. Skipping fallback.")
-            return [{"Raw_OCR_Text": "", "Data_Type": "OCR_FAILED", "Error": str(e)}]
-        finally:
-            if cleaned_path != path and os.path.exists(cleaned_path):
-                os.remove(cleaned_path)
-
-    # Note: _is_ocr_garbage logic removed to finalize local-only requirement

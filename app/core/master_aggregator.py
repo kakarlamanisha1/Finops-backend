@@ -21,6 +21,24 @@ class MasterAggregator:
             if ins: all_insights.extend(ins)
             if forc: all_forecasts.extend(forc)
 
+        if not all_insights and bus:
+            # group_insights is empty but BUs are registered.
+            # This means data was ingested but analysis wasn't run yet.
+            # Auto-trigger analysis for all registered BUs now (synchronous, on-demand).
+            print(f" [Aggregator] group_insights empty — triggering on-demand analysis for: {bus}")
+            from app.core.intelligence_engine import IntelligenceEngine
+            for bu in bus:
+                try:
+                    engine = IntelligenceEngine(bu)
+                    engine.process_insights()
+                    # Re-fetch after analysis
+                    ins  = _db.fetch_insights(bu)
+                    forc = _db.fetch_forecasts(bu)
+                    if ins:  all_insights.extend(ins)
+                    if forc: all_forecasts.extend(forc)
+                except Exception as e:
+                    print(f" [Aggregator] Auto-analysis failed for '{bu}': {e}")
+
         if not all_insights:
             return []
 
@@ -49,17 +67,46 @@ class MasterAggregator:
             'EBITDA', 'Net_Profit', 'Cash_Inflow', 'Cash_Outflow', 
             'Net_Cash_Flow', 'Receivables', 'Payables', 'Inventory', 
             'COGS', 'OpEx', 'Fixed_Cost', 
-            'Variable_Cost', 'Travel_Exp'
+            'Variable_Cost', 'Travel_Exp',
+            'AR_Aging_30', 'AR_Aging_60', 'AR_Aging_90',
+            'AP_Aging_30', 'AP_Aging_60', 'AP_Aging_90'
         ]
         
         # Performance Metrics to Average
-        avg_cols = ['Forecast_Accuracy', 'Data_Confidence_Score', 'OCR_Confidence']
+        avg_cols = [
+            'Forecast_Accuracy', 'Data_Confidence_Score', 'OCR_Confidence',
+            'Current_Ratio', 'Quick_Ratio', 'Cash_Runway_Days',
+            'Inventory_Turnover', 'Asset_Turnover', 'Cash_Conversion_Cycle',
+            'Debt_to_Equity_Ratio', 'Interest_Coverage_Ratio'
+        ]
         
         # Group by Date
         agg_rules = {c: 'sum' for c in sum_cols if c in df.columns}
         agg_rules.update({c: 'mean' for c in avg_cols if c in df.columns})
         
+        # Add IC, Anomaly flags, and Ratios to aggregation
+        agg_rules.update({
+            "IC_Elimination_AR": "sum",
+            "IC_Elimination_AP": "sum",
+            "is_anomaly": "max",
+            "anomaly_score": "max",
+            "Current_Ratio": "mean",
+            "Quick_Ratio": "mean",
+            "Debt_to_Equity_Ratio": "mean",
+            "Interest_Coverage_Ratio": "mean",
+            "AI_Summary": "first"
+        })
+        
         global_df = df.groupby('Date').agg(agg_rules).reset_index()
+        
+        # ─── Consolidated Elimination Engine (CFO V6) ──────────
+        # Subtract Intercompany Sales/Expenses from Group Totals to avoid double counting
+        if 'IC_Elimination_AR' in global_df.columns:
+            global_df['Net_Revenue'] = global_df['Net_Revenue'] - global_df['IC_Elimination_AR']
+        if 'IC_Elimination_AP' in global_df.columns:
+            # We don't have Total_Expenses in sum_cols yet, so we use COGS/OpEx if available
+            # but let's just adjust COGS as a primary elimination target
+            global_df['COGS'] = global_df['COGS'] - global_df['IC_Elimination_AP']
         
         # ─── Recalculate Global Margins (V5 Elite - Forecast Aware) ──────────
         # Use the maximum of Actual or Forecast revenue as the base for percentages

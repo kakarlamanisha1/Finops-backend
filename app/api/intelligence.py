@@ -1,4 +1,5 @@
 from fastapi import APIRouter, HTTPException
+from typing import Dict, Any
 from app.core.pipeline import FinancialPipeline
 from app.database.db_manager import DatabaseManager
 from app.core.rag_engine import RagEngine
@@ -16,14 +17,19 @@ async def get_available_bus():
     """Lists all Business Units and ensures 'All BU' is strictly unique."""
     raw_list = pipeline.list_available_bus()
     
-    # Aggressive Filter: Remove anything that looks like "All BU", "All_BU", or "all bu"
+    # Aggressive De-Duplication: Normalize names and keep only high-quality unique entries
+    seen_normalized = set()
     clean_list = []
+    
     for b in raw_list:
         norm = b.lower().replace("_", " ").strip()
-        if norm != "all bu":
-            clean_list.append(b)
+        if norm != "all bu" and norm not in seen_normalized:
+            # Display logic: Prefer Space over Underscore
+            display_name = b.replace("_", " ").strip()
+            clean_list.append(display_name)
+            seen_normalized.add(norm)
             
-    return {"units": ["All BU"] + clean_list}
+    return {"units": ["All BU"] + sorted(clean_list)}
 
 
 @router.post("/analyse/{bu_name}")
@@ -52,6 +58,10 @@ async def get_formatted_dashboard(bu_name: str, mode: str = "Forecast", time_fil
     Returns pre-shaped panel payloads for every frontend component.
     Handles 'All BU' by aggregating data across all business units.
     """
+    # Normalize BU name (Replace space with underscore for DB matching, unless it's "All BU")
+    if bu_name.lower() != "all bu":
+        bu_name = bu_name.replace(" ", "_")
+
     try:
         if bu_name == "All BU":
             # [ALL BU MODE] Fetch aggregated global data
@@ -66,12 +76,25 @@ async def get_formatted_dashboard(bu_name: str, mode: str = "Forecast", time_fil
             all_records = historical + projections
 
         # Merge and sort (Newest first)
-        all_records.sort(key=lambda x: x['Date'], reverse=True)
+        all_records.sort(key=lambda x: str(x.get('Date', '')), reverse=True)
+
+        if not all_records:
+            # No data in group_insights — auto-trigger analysis and retry once
+            if bu_name != "All BU":
+                print(f" [Dashboard] No insights for '{bu_name}' — triggering on-demand analysis...")
+                try:
+                    pipeline.analyse_business(bu_name)
+                    historical   = db.fetch_insights(bu_name)
+                    projections  = [] if mode.lower() == "actual" else db.fetch_forecasts(bu_name)
+                    all_records  = historical + projections
+                    all_records.sort(key=lambda x: str(x.get('Date', '')), reverse=True)
+                except Exception as ae:
+                    print(f" [Dashboard] Auto-analysis failed for '{bu_name}': {ae}")
 
         if not all_records:
             raise HTTPException(
                 status_code=404,
-                detail=f"No results found for '{bu_name}'."
+                detail=f"No data found for '{bu_name}'. Please upload financial files first."
             )
             
         payload = format_dashboard(all_records, time_filter=time_filter.upper(), mode=mode)
@@ -124,6 +147,8 @@ async def simulate_scenario(
     Scenario Simulator: Calculates real Profit and Cash impact.
     Handles 'All BU' by using a consolidated group-wide baseline.
     """
+    if bu_name.lower() != "all bu":
+        bu_name = bu_name.replace(" ", "_")
     try:
         if bu_name == "All BU":
             # Use MasterAggregator to get the group-wide latest baseline
@@ -186,6 +211,8 @@ async def get_anomalies(bu_name: str):
     """
     Anomaly Detection: Aggregates flags across all BUs if 'All BU' is selected.
     """
+    if bu_name.lower() != "all bu":
+        bu_name = bu_name.replace(" ", "_")
     try:
         if bu_name == "All BU":
             # Fetch all units and aggregate their real anomalies
@@ -242,7 +269,25 @@ async def get_anomalies(bu_name: str):
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
-    except HTTPException:
-        raise
+
+
+@router.post("/ai-predictions/{bu_name}")
+async def get_ai_predictions(bu_name: str, context: Dict = None):
+    """
+    Synthesizes ALL signals (KPIs, Risks, Anomalies, Scenarios) 
+    into a forward-looking prediction report using Llama 3.
+    """
+    if bu_name.lower() != "all bu":
+        bu_name = bu_name.replace(" ", "_")
+    try:
+        report = rag_engine.generate_ai_predictions(bu_name, context or {})
+        return {
+            "bu": bu_name,
+            "status": "success",
+            "narrative": report.get("narrative", ""),
+            "predictions": report.get("predictions", [])
+        }
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        import traceback
+        print(f" [!] Prediction Error: {e}\n{traceback.format_exc()}")
+        raise HTTPException(status_code=500, detail="Intelligence synthesis failed.")

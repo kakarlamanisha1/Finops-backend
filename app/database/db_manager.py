@@ -21,14 +21,26 @@ RAW_COLUMNS = [
 INSIGHTS_COLUMNS = [
     "Date", "BU_ID", "BU_Name", "Processing_Status",
     "Net_Revenue", "Target_Revenue", "Forecast_Revenue", "Revenue_vs_Target_Percentage",
-    "COGS", "OpEx", "Fixed_Cost", "Variable_Cost", "Travel_Exp",
+    "Total_Expenses", "COGS", "OpEx", "Fixed_Cost", "Variable_Cost", "Travel_Exp",
     "EBITDA", "EBITDA_Percentage", "Net_Profit", "Net_Profit_Percentage", "Margin_Bridge",
     "Cash_Inflow", "Cash_Outflow", "Net_Cash_Flow", "Liquidity_Status",
-    "Receivables", "Payables", "Inventory", "Working_Capital",
-    "DSO", "DPO", "Inventory_Days",
-    "Forecast_Accuracy", "Variance_Amount", "Variance_Percentage",
+
+    # --- New Level Architecture KPI Columns ---
+    "Current_Ratio", "Quick_Ratio", "Cash_Runway_Days",
+    "Cash_Conversion_Cycle", "Net_Working_Capital_Days",
+    "Inventory_Turnover", "Asset_Turnover", "Expense_to_Rev_Percentage",
+    "Debt_to_Equity_Ratio", "Interest_Coverage_Ratio", "Debt_Service_Coverage_Ratio",
+    "Effective_Tax_Rate", "Tax_Payable", "Tax_Provision",
+
+    "Receivables", "Payables", "Inventory", "Working_Capital", "DSO", "DPO", "DIO",
+    "Customer_Count", "Active_Customers", "Churn_Rate_Percentage",
+    "AR_Aging_30", "AR_Aging_60", "AR_Aging_90", "Collection_Efficiency_Pct",
+    "AP_Aging_30", "AP_Aging_60", "AP_Aging_90", "Payment_Efficiency_Pct",
+
+    "Forecast_Accuracy", "Variance_Amount", "Variance_Percentage", "Forecast_Lower", "Forecast_Upper", "Forecast_Uncertainty",
     "Anomaly_Travel_Flag", "Travel_Z_Score", "Anomaly_Target_Gap_Flag", "Anomaly_EBITDA_High_Flag", "Anomaly_Structural_Flag",
-    "Revenue_Growth_Percentage", "OCR_Confidence", "Data_Confidence_Score", "AI_Summary"
+    "Revenue_Growth_Percentage", "OCR_Confidence", "Data_Confidence_Score", "AI_Summary", "Feature_Importance", "Risk_Severity",
+    "IC_Elimination_AR", "IC_Elimination_AP", "is_anomaly", "anomaly_score"
 ]
 
 class DatabaseManager:
@@ -37,8 +49,10 @@ class DatabaseManager:
     Handles all persistent storage for FinOps records and AI analytics.
     """
     _instance = None
+    _initialized = False
+    _prefix_cache = set()
 
-    def __new__(cls):
+    def __new__(cls, *args, **kwargs):
         if not cls._instance:
             cls._instance = super(DatabaseManager, cls).__new__(cls)
             cls._instance._initialized = False
@@ -69,6 +83,13 @@ class DatabaseManager:
             password=self.password,
             port=self.port
         )
+
+    def execute_query(self, sql: str, params: tuple = None):
+        """Execute a raw SQL query with automatic connection management."""
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, params)
+                conn.commit()
 
     def _init_db(self):
         """Initializes the core control tables (Registry, History, Ingestion Queue)."""
@@ -130,8 +151,143 @@ class DatabaseManager:
                         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     )
                 """)
+
+                # 4b. Target Table (Financial Planning & Analysis)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS targets (
+                        Date DATE,
+                        BU_Name TEXT,
+                        Target_Revenue NUMERIC(18, 2),
+                        Target_EBITDA NUMERIC(18, 2),
+                        Target_Cash NUMERIC(18, 2),
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        PRIMARY KEY (Date, BU_Name)
+                    )
+                """)
+
+                # 5. BUSINESS UNIT REGISTRY (Hierarchy Root)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS dim_business_units (
+                        bu_id VARCHAR(50) PRIMARY KEY,
+                        bu_name VARCHAR(100) NOT NULL,
+                        parent_group VARCHAR(50) DEFAULT 'Zamil Group',
+                        region VARCHAR(50),
+                        currency VARCHAR(10) DEFAULT 'USD',
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """)
+
+                # 6. CHART OF ACCOUNTS (Categorization Bridge)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS dim_accounts (
+                        account_code VARCHAR(100) PRIMARY KEY,
+                        account_name VARCHAR(150) NOT NULL,
+                        account_type VARCHAR(50), -- Revenue, Expense, Asset, Liability
+                        sub_type VARCHAR(100),
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """)
+
+                # 7. Unified Modular Tables (Advanced Architecture V5)
+                # These store ALL BU data in single tables for massive scalability.
+
+                # General Ledger (Backbone)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS gl_entries (
+                        id SERIAL PRIMARY KEY,
+                        bu_id VARCHAR(50) NOT NULL,
+                        group_id VARCHAR(50) DEFAULT 'Zamil',
+                        date DATE NOT NULL,
+                        account_code VARCHAR(100),
+                        account_name TEXT,
+                        amount NUMERIC(18, 2) NOT NULL,
+                        entry_type VARCHAR(20), -- DEBIT / CREDIT
+                        description TEXT,
+                        extra_data JSONB,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """)
+
+                # Accounts Receivable (AR List)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS ar_transactions (
+                        id SERIAL PRIMARY KEY,
+                        bu_id VARCHAR(50) NOT NULL,
+                        invoice_number VARCHAR(100),
+                        customer_name TEXT,
+                        date DATE NOT NULL,
+                        due_date DATE,
+                        amount NUMERIC(18, 2),
+                        status VARCHAR(20), -- PAID / OVERDUE / PENDING
+                        extra_data JSONB,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """)
+
+                # Accounts Payable (AP List)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS ap_transactions (
+                        id SERIAL PRIMARY KEY,
+                        bu_id VARCHAR(50) NOT NULL,
+                        bill_number VARCHAR(100),
+                        vendor_name TEXT,
+                        date DATE NOT NULL,
+                        amount NUMERIC(18, 2),
+                        status VARCHAR(20),
+                        extra_data JSONB,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """)
+
+                # Cash & Treasury (Cash Flow)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS cash_transactions (
+                        id SERIAL PRIMARY KEY,
+                        bu_id VARCHAR(50) NOT NULL,
+                        date DATE NOT NULL,
+                        transaction_type VARCHAR(50), -- OPERATING / INVESTING / FINANCING
+                        amount NUMERIC(18, 2),
+                        balance NUMERIC(18, 2),
+                        description TEXT,
+                        extra_data JSONB,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """)
+
+                # 8. Global Serving Tables (New Unified Architecture)
+                ana_cols_list = []
+                for c in INSIGHTS_COLUMNS:
+                    if c in ["Date", "BU_ID"]:
+                        continue
+                    if c in ["AI_Summary", "Liquidity_Status", "Processing_Status", "BU_Name", "Feature_Importance", "Risk_Severity"]:
+                        ana_cols_list.append(f'"{c}" TEXT')
+                    else:
+                        ana_cols_list.append(f'"{c}" NUMERIC(18,2)')
+                
+                ana_cols = ", ".join(ana_cols_list)
+                
+                cur.execute(f"""
+                    CREATE TABLE IF NOT EXISTS group_insights (
+                        id SERIAL PRIMARY KEY, 
+                        "Date" DATE, 
+                        "BU_ID" TEXT, 
+                        {ana_cols}, 
+                        analyzed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        CONSTRAINT group_insights_unique_period UNIQUE ("Date", "BU_ID")
+                    )
+                """)
+                cur.execute(f"""
+                    CREATE TABLE IF NOT EXISTS group_forecasts (
+                        id SERIAL PRIMARY KEY, 
+                        "Date" DATE, 
+                        "BU_ID" TEXT, 
+                        {ana_cols}, 
+                        forecast_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """)
+
                 conn.commit()
-                logger.info(" [DB] Core Intelligence & Security Tables Verified.")
+                logger.info(" [DB] Core Intelligence & Advanced Modular Tables Verified.")
 
     # ─── BU Lifecycle Management ──────────────────────────────────────────────
 
@@ -144,136 +300,18 @@ class DatabaseManager:
                     (bu_name, prefix)
                 )
                 conn.commit()
-        
-        self._create_bu_tables(prefix)
         return prefix
 
-    def _create_bu_tables(self, prefix: str):
-        """Creates the raw/insights/forecasts tables for a specific Business Unit."""
-        with self._conn() as conn:
-            with conn.cursor() as cur:
-                # 1. Raw Staging Table (Dynamic Mapping)
-                raw_cols_list = []
-                for c in RAW_COLUMNS:
-                    if c == "Date":
-                        raw_cols_list.append(f"\"{c}\" DATE")
-                    elif c in ["BU_ID", "BU_Name", "Processing_Status"]:
-                        raw_cols_list.append(f"\"{c}\" TEXT")
-                    else:
-                        # Financial data should store as NUMERIC for accuracy
-                        raw_cols_list.append(f"\"{c}\" NUMERIC(18,2)")
-                
-                raw_cols_str = ", ".join(raw_cols_list)
-                cur.execute(f"CREATE TABLE IF NOT EXISTS {prefix}_raw (id SERIAL PRIMARY KEY, {raw_cols_str}, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
-                
-                # 2. Insights & Forecasts (Structured Analytics)
-                # Filter out Date and BU_ID from ana_cols because they are handled explicitly
-                ana_cols_list = []
-                for c in INSIGHTS_COLUMNS:
-                    if c in ["Date", "BU_ID"]:
-                        continue
-                    if c in ["AI_Summary", "Liquidity_Status", "Processing_Status", "BU_Name"]:
-                        ana_cols_list.append(f'"{c}" TEXT')
-                    else:
-                        ana_cols_list.append(f'"{c}" NUMERIC(18,2)')
-                
-                ana_cols = ", ".join(ana_cols_list)
-                cur.execute(f"""
-                    CREATE TABLE IF NOT EXISTS {prefix}_insights (
-                        id SERIAL PRIMARY KEY, 
-                        "Date" DATE, 
-                        "BU_ID" TEXT, 
-                        {ana_cols}, 
-                        analyzed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                    )
-                """)
-                cur.execute(f"""
-                    CREATE TABLE IF NOT EXISTS {prefix}_forecasts (
-                        id SERIAL PRIMARY KEY, 
-                        "Date" DATE, 
-                        "BU_ID" TEXT, 
-                        {ana_cols}, 
-                        forecast_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                    )
-                """)
-                
-                # Add Unique constraint to insights for ON CONFLICT support
-                cur.execute(f"ALTER TABLE {prefix}_insights DROP CONSTRAINT IF EXISTS {prefix}_unique_period")
-                cur.execute(f"ALTER TABLE {prefix}_insights ADD CONSTRAINT {prefix}_unique_period UNIQUE (\"Date\", \"BU_ID\")")
-                
-                conn.commit()
-        
-        # After creating new tables, always sync the Master Views
-        self.sync_unified_views()
-
-    def sync_unified_views(self):
-        """
-        Dynamically rebuilds Group-Level Unified Views across all registered BUs.
-        This provides a single point of entry for the AI to query all units without UNION ALL.
-        """
-        try:
-            with self._conn() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("SELECT table_prefix FROM _bu_registry")
-                    prefixes = [r[0] for r in cur.fetchall()]
-                    
-                    if not prefixes: return
-                    
-                    # Create Master Insights View
-                    insights_union = " UNION ALL ".join([f'SELECT * FROM "{p}_insights"' for p in prefixes])
-                    cur.execute(f"CREATE OR REPLACE VIEW group_insights_view AS {insights_union}")
-                    
-                    # Create Master Forecasts View
-                    forecasts_union = " UNION ALL ".join([f'SELECT * FROM "{p}_forecasts"' for p in prefixes])
-                    cur.execute(f"CREATE OR REPLACE VIEW group_forecasts_view AS {forecasts_union}")
-                    
-                    conn.commit()
-            logger.info(" [DB] Unified Intelligence Views: SYNCHRONIZED")
-        except Exception as e:
-            logger.error(f" [DB] View Sync Failed (Possibly tables not ready yet): {e}")
 
     # ─── Data Operations (CRUD) ───────────────────────────────────────────────
 
-    def upsert_raw(self, bu_name: str, records: List[Dict]):
-        if not records: return
-        prefix = self._get_prefix(bu_name)
-        with self._conn() as conn:
-            with conn.cursor() as cur:
-                for rec in records:
-                    cols = [c for c in RAW_COLUMNS if c in rec]
-                    placeholders = ", ".join(["%s"] * len(cols))
-                    col_str = ", ".join([f"\"{c}\"" for c in cols])
-                    
-                    vals = []
-                    for c in cols:
-                        v = rec.get(c)
-                        # CFO Precision: Handle NaN/None for Numeric/Date columns
-                        if v is None or (isinstance(v, float) and v != v):
-                            vals.append(None)
-                        else:
-                            vals.append(str(v))
-                            
-                    cur.execute(f"INSERT INTO {prefix}_raw ({col_str}) VALUES ({placeholders})", vals)
-                
-                cur.execute("UPDATE _bu_registry SET last_upload = CURRENT_TIMESTAMP WHERE bu_name = %s", (bu_name,))
-                conn.commit()
-
-    def fetch_raw(self, bu_name: str) -> List[Dict]:
-        prefix = self._get_prefix(bu_name)
-        with self._conn() as conn:
-            from psycopg2.extras import RealDictCursor
-            with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute(f"SELECT * FROM {prefix}_raw ORDER BY created_at DESC")
-                return [dict(r) for r in cur.fetchall()]
-
     def upsert_insights(self, bu_name: str, records: List[Dict]):
         if not records: return
-        prefix = self._get_prefix(bu_name)
+        self._get_prefix(bu_name)  # Auto-register BU in registry
         with self._conn() as conn:
             with conn.cursor() as cur:
                 for rec in records:
-                    # Filter for columns that actually exist in the insight schema
-                    cols = [c for c in rec.keys() if c not in ["id", "created_at"]]
+                    cols = [c for c in rec.keys() if c not in ["id", "created_at", "analyzed_at"]]
                     placeholders = ", ".join(["%s"] * len(cols))
                     col_str = ", ".join([f"\"{c}\"" for c in cols])
                     vals = [rec[c] for c in cols]
@@ -281,50 +319,151 @@ class DatabaseManager:
                     # Conflict on (Date, BU_ID)
                     update_stmt = ", ".join([f'"{c}" = EXCLUDED."{c}"' for c in cols])
                     cur.execute(f"""
-                        INSERT INTO {prefix}_insights ({col_str}) VALUES ({placeholders})
+                        INSERT INTO group_insights ({col_str}) VALUES ({placeholders})
                         ON CONFLICT ("Date", "BU_ID") DO UPDATE SET
                         {update_stmt}
                     """, vals)
                 conn.commit()
 
-    def upsert_forecasts(self, bu_name: str, records: List[Dict]):
+    def upsert_targets(self, records: List[Dict]):
+        """Upserts financial targets (AOP) for BUs."""
         if not records: return
-        prefix = self._get_prefix(bu_name)
+        sql = """
+            INSERT INTO targets ("date", "bu_name", "target_revenue", "target_ebitda", "target_cash")
+            VALUES (%(date)s, %(bu_id)s, %(target_revenue)s, %(target_ebitda)s, %(target_cash)s)
+            ON CONFLICT ("date", "bu_name") DO UPDATE SET
+                "target_revenue" = EXCLUDED.target_revenue,
+                "target_ebitda" = EXCLUDED.target_ebitda,
+                "target_cash" = EXCLUDED.target_cash,
+                created_at = CURRENT_TIMESTAMP
+        """
         with self._conn() as conn:
             with conn.cursor() as cur:
-                # Clear existing projections to avoid stale forecasts
-                cur.execute(f"DELETE FROM {prefix}_forecasts")
+                for row in records:
+                    cur.execute(sql, row)
+                conn.commit()
+
+    def upsert_forecasts(self, bu_name: str, records: List[Dict]):
+        if not records: return
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                # Clear existing projections to avoid stale forecasts for this BU
+                cur.execute("DELETE FROM group_forecasts WHERE \"BU_ID\" = %s", (bu_name,))
                 for rec in records:
-                    cols = [c for c in rec.keys() if c not in ["id", "created_at"]]
+                    cols = [c for c in rec.keys() if c not in ["id", "created_at", "forecast_at"]]
                     placeholders = ", ".join(["%s"] * len(cols))
                     col_str = ", ".join([f"\"{c}\"" for c in cols])
                     vals = [rec[c] for c in cols]
-                    cur.execute(f"INSERT INTO {prefix}_forecasts ({col_str}) VALUES ({placeholders})", vals)
+                    cur.execute(f"INSERT INTO group_forecasts ({col_str}) VALUES ({placeholders})", vals)
                 conn.commit()
 
     def fetch_insights(self, bu_name: str) -> List[Dict]:
-        prefix = self._get_prefix(bu_name)
         try:
             with self._conn() as conn:
                 from psycopg2.extras import RealDictCursor
                 with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                    cur.execute(f"SELECT * FROM {prefix}_insights ORDER BY \"Date\" DESC")
+                    cur.execute("SELECT * FROM group_insights WHERE \"BU_ID\" = %s ORDER BY \"Date\" DESC", (bu_name,))
                     return [dict(r) for r in cur.fetchall()]
         except Exception as e:
-            logger.warning(f" [DB] Insights table not found for {bu_name}: {e}")
+            logger.warning(f" [DB] Insights table fetch failed for {bu_name}: {e}")
             return []
 
     def fetch_forecasts(self, bu_name: str) -> List[Dict]:
-        prefix = self._get_prefix(bu_name)
         try:
             with self._conn() as conn:
                 from psycopg2.extras import RealDictCursor
                 with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                    cur.execute(f"SELECT * FROM {prefix}_forecasts ORDER BY \"Date\" ASC")
+                    cur.execute("SELECT * FROM group_forecasts WHERE \"BU_ID\" = %s ORDER BY \"Date\" ASC", (bu_name,))
                     return [dict(r) for r in cur.fetchall()]
         except Exception as e:
-            logger.warning(f" [DB] Forecasts table not found for {bu_name}: {e}")
+            logger.warning(f" [DB] Forecasts table fetch failed for {bu_name}: {e}")
             return []
+
+
+    # ─── Unified Modular Data Access ──────────────────────────────────────────
+
+    def upsert_gl(self, entries: List[Dict]):
+        if not entries: return
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                for row in entries:
+                    cols = [c for c in row.keys() if c != 'id']
+                    col_str = ", ".join([f'"{c}"' for c in cols])
+                    placeholders = ", ".join(["%s"] * len(cols))
+                    vals = [json.dumps(row[c]) if isinstance(row[c], (dict, list)) else row[c] for c in cols]
+                    cur.execute(f"INSERT INTO gl_entries ({col_str}) VALUES ({placeholders})", vals)
+                conn.commit()
+
+    def fetch_gl(self, bu_name: str) -> List[Dict]:
+        with self._conn() as conn:
+            from psycopg2.extras import RealDictCursor
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("SELECT * FROM gl_entries WHERE bu_id = %s ORDER BY date ASC", (bu_name,))
+                return [dict(r) for r in cur.fetchall()]
+
+    def fetch_targets(self, bu_name: str) -> List[Dict]:
+        with self._conn() as conn:
+            from psycopg2.extras import RealDictCursor
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("SELECT * FROM targets WHERE BU_Name = %s ORDER BY Date ASC", (bu_name,))
+                return [dict(r) for r in cur.fetchall()]
+
+    def upsert_ar(self, transactions: List[Dict]):
+        if not transactions: return
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                for row in transactions:
+                    cols = [c for c in row.keys() if c != 'id']
+                    col_str = ", ".join([f'"{c}"' for c in cols])
+                    placeholders = ", ".join(["%s"] * len(cols))
+                    vals = [json.dumps(row[c]) if isinstance(row[c], (dict, list)) else row[c] for c in cols]
+                    cur.execute(f"INSERT INTO ar_transactions ({col_str}) VALUES ({placeholders})", vals)
+                conn.commit()
+
+    def fetch_ar(self, bu_name: str) -> List[Dict]:
+        with self._conn() as conn:
+            from psycopg2.extras import RealDictCursor
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("SELECT * FROM ar_transactions WHERE bu_id = %s ORDER BY date ASC", (bu_name,))
+                return [dict(r) for r in cur.fetchall()]
+
+    def upsert_ap(self, transactions: List[Dict]):
+        if not transactions: return
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                for row in transactions:
+                    cols = [c for c in row.keys() if c != 'id']
+                    col_str = ", ".join([f'"{c}"' for c in cols])
+                    placeholders = ", ".join(["%s"] * len(cols))
+                    vals = [json.dumps(row[c]) if isinstance(row[c], (dict, list)) else row[c] for c in cols]
+                    cur.execute(f"INSERT INTO ap_transactions ({col_str}) VALUES ({placeholders})", vals)
+                conn.commit()
+
+    def fetch_ap(self, bu_name: str) -> List[Dict]:
+        with self._conn() as conn:
+            from psycopg2.extras import RealDictCursor
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("SELECT * FROM ap_transactions WHERE bu_id = %s ORDER BY date ASC", (bu_name,))
+                return [dict(r) for r in cur.fetchall()]
+
+    def upsert_cash(self, transactions: List[Dict]):
+        if not transactions: return
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                for row in transactions:
+                    cols = [c for c in row.keys() if c != 'id']
+                    col_str = ", ".join([f'"{c}"' for c in cols])
+                    placeholders = ", ".join(["%s"] * len(cols))
+                    vals = [json.dumps(row[c]) if isinstance(row[c], (dict, list)) else row[c] for c in cols]
+                    cur.execute(f"INSERT INTO cash_transactions ({col_str}) VALUES ({placeholders})", vals)
+                conn.commit()
+
+    def fetch_cash(self, bu_name: str) -> List[Dict]:
+        with self._conn() as conn:
+            from psycopg2.extras import RealDictCursor
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("SELECT * FROM cash_transactions WHERE bu_id = %s ORDER BY date ASC", (bu_name,))
+                return [dict(r) for r in cur.fetchall()]
 
     # ─── Ingestion Logging ───────────────────────────────────────────────────
 
@@ -344,12 +483,56 @@ class DatabaseManager:
                         processed_at = CURRENT_TIMESTAMP
                 """, (id, file_name, 'finance_doc', origin, subject, sender, records, status, error))
                 conn.commit()
+    def fetch_modular_snapshot(self, bu_id: str) -> dict:
+        """
+        Gathers a consolidated snapshot from the 4 modular pillars for a BU.
+        Aggregates GL, AR, AP, and CASH for high-precision KPI computation.
+        """
+        conn = self._conn()
+        cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+        
+        try:
+            # Aggregate GL metrics (Revenue, COGS, OpEx)
+            cur.execute("""
+                SELECT 
+                    SUM(CASE WHEN account_code = 'REV_100' THEN amount ELSE 0 END) as Net_Revenue,
+                    SUM(CASE WHEN account_code = 'EXP_200' THEN amount ELSE 0 END) as COGS,
+                    SUM(CASE WHEN account_code = 'EXP_300' THEN amount ELSE 0 END) as OpEx,
+                    MAX(date) as Date
+                FROM gl_entries WHERE bu_id = %s
+            """, (bu_id,))
+            gl = cur.fetchone()
+            
+            # Aggregate AR metrics (Receivables, Aging)
+            cur.execute("""
+                SELECT 
+                    SUM(amount) as Receivables,
+                    AVG(CASE WHEN due_date IS NOT NULL THEN CURRENT_DATE - due_date ELSE 0 END) as DSO,
+                    SUM(CASE WHEN due_date IS NOT NULL AND (CURRENT_DATE - due_date) > 60 THEN amount ELSE 0 END) as Overdue_60
+                FROM ar_transactions WHERE bu_id = %s
+            """, (bu_id,))
+            ar = cur.fetchone()
+            
+            # Aggregate CASH metrics
+            cur.execute("""
+                SELECT 
+                    SUM(amount) as Net_Cash_Flow
+                FROM cash_transactions WHERE bu_id = %s
+            """, (bu_id,))
+            cash = cur.fetchone()
+            
+            return {**(gl or {}), **(ar or {}), **(cash or {})}
+        finally:
+            conn.close()
 
     def list_bus(self) -> List[str]:
         with self._conn() as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT bu_name FROM _bu_registry ORDER BY bu_name")
                 return [r[0] for r in cur.fetchall()]
+
+
+
 
     # ─── Chat History Store ───────────────────────────────────────────────────
 
@@ -367,3 +550,14 @@ class DatabaseManager:
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM chat_history WHERE session_id = %s", (session_id,))
                 conn.commit()
+
+    def fetch_ingestion_logs(self, limit: int = 100) -> List[Dict[str, Any]]:
+        """Retrieves history of processed financial documents."""
+        with self._conn() as conn:
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                cur.execute("""
+                    SELECT * FROM _ingestion_history 
+                    ORDER BY processed_at DESC 
+                    LIMIT %s
+                """, (limit,))
+                return [dict(r) for r in cur.fetchall()]

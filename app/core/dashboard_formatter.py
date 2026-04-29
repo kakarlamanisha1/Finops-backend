@@ -133,7 +133,8 @@ def build_kpi_data(
     inventory    = _f(latest.get("Inventory"))
     dso          = _f(latest.get("DSO"))
     dpo          = _f(latest.get("DPO"))
-    inv_days     = _f(latest.get("Inventory_Days"))
+    dio          = _f(latest.get("DIO"))
+    ccc          = _f(latest.get("Cash_Conversion_Cycle"))
     wc_str       = _fmt_currency(wc_total)
     # WC formula: Receivables + Inventory - Payables
     wc_formula   = (
@@ -161,38 +162,37 @@ def build_kpi_data(
         # ── Card 1: Revenue ────────────────────────────────────────────────────
         {
             "id": 1,
-            "title": "Projected Revenue" if is_forecast else "Net Revenue",
+            "title": "Total Projected Revenue" if is_forecast else "Total Net Revenue",
             "value": val_str,
             "subValue": None,
             "targetValue": target_str,
             "variance": var_str,
             "trendDirection": "up" if rev_target_pct >= 100 else "down",
-            "trendText": f"{rev_target_pct:.1f}% of Target ({target_str})",
+            "trendText": f"Target: {target_str} ({var_str})",
             "trendColorClass": "text-emerald-600" if rev_target_pct >= 100 else "text-rose-500",
             "insightText": (
-                f"Variance: {var_str}  ·  "
-                f"{'+' if growth >= 0 else ''}{growth:.1f}% MoM growth"
+                f"{'↑' if growth >= 0 else '↓'} {abs(growth):.1f}% vs last period"
             ),
         },
         # ── Card 2: EBITDA ─────────────────────────────────────────────────────
         {
             "id": 2,
-            "title": "EBITDA %",
+            "title": "Total EBITDA %",
             "value": f"{ebitda_pct:.1f}%",
             "subValue": None,
             "targetValue": None,
             "variance": None,
             "trendDirection": "up" if ebitda_diff >= 0 else "down",
             "trendText": (
-                f"{'+' if ebitda_diff >= 0 else ''}{ebitda_diff}% vs last period"
+                f"{'↑' if ebitda_diff >= 0 else '↓'} {abs(ebitda_diff)}% vs last period"
             ),
             "trendColorClass": "text-emerald-600" if ebitda_diff >= 0 else "text-rose-500",
-            "insightText": f"Absolute: {ebitda_abs_str}  ·  {ebitda_benchmark}",
+            "insightText": ebitda_benchmark,
         },
         # ── Card 3: Cash Flow ──────────────────────────────────────────────────
         {
             "id": 3,
-            "title": "Net Cash Flow",
+            "title": "Total Net Cash Flow",
             "value": cash_str,
             "subValue": None,
             "targetValue": None,
@@ -203,25 +203,25 @@ def build_kpi_data(
                 ("Healthy" if cash_val >= 0 else "Stability Alert")
             ),
             "trendColorClass": "text-emerald-600" if cash_val >= 0 else "text-rose-500",
-            "insightText": cash_bridge,
+            "insightText": f"Runway: {_f(latest.get('Cash_Runway_Days')):.0f} days · {cash_str} Net",
         },
         # ── Card 4: Working Capital ────────────────────────────────────────────
         {
             "id": 4,
-            "title": "Working Capital",
+            "title": "Total Working Capital",
             "value": wc_str,
             "subValue": None,
             "targetValue": None,
             "variance": None,
             "trendDirection": "up" if wc_total >= 0 else "down",
-            "trendText": f"DSO {dso:.0f}d · DPO {dpo:.0f}d · Inv {inv_days:.0f}d",
+            "trendText": f"DSO {dso:.0f}d · DPO {dpo:.0f}d · DIO {dio:.0f}d",
             "trendColorClass": "text-emerald-600" if wc_total >= 0 else "text-rose-500",
-            "insightText": wc_formula,
+            "insightText": f"Cash Cycle: {ccc:.0f} days",
         },
         # ── Card 5: Forecast Accuracy (CFO-Grade) ────
         {
             "id": 5,
-            "title": "Forecast Accuracy",
+            "title": "Intelligence Confidence",
             "value": f"{forecast_acc:.0f}%" if not is_forecast else "Pending",
             "subValue": "Verified History" if not is_forecast else "",
             "targetValue": None,
@@ -229,7 +229,7 @@ def build_kpi_data(
             "trendDirection": "up" if forecast_acc >= 85 else "down",
             "trendText": f"Historical Avg" if not is_forecast else f"85% Model Reliability",
             "trendColorClass": "text-emerald-600" if (not is_forecast and forecast_acc >= 85) or is_forecast else "text-amber-500",
-            "insightText": f"Based on {sample_note}  ·  {acc_method}",
+            "insightText": f"AI Method: {acc_method}",
         },
         # ── Card 6: Data Confidence ────────────────────────────────────────────
         {
@@ -399,6 +399,76 @@ def build_risks(latest: dict) -> list:
     return risks
 
 
+# ─── Advanced Modular Panels (V5) ───────────────────────────────────────────
+
+def build_advanced_modular_kpis(latest: dict) -> dict:
+    """
+    Returns the new Level Architecture KPIs grouped by module for the 
+    detailed 'Modular Suite' view in the frontend.
+    """
+    return {
+        "liquidity": [
+            {
+                "label": "Current Ratio", 
+                "value": f"{_f(latest.get('Current_Ratio')):.2f}x", 
+                "status": "Healthy" if _f(latest.get('Current_Ratio')) > 1.2 else "Review",
+                "desc": "Ability to pay short-term debt"
+            },
+            {
+                "label": "Quick Ratio", 
+                "value": f"{_f(latest.get('Quick_Ratio')):.2f}x",
+                "desc": "Acid-test (Cash+AR / Payables)"
+            },
+            {
+                "label": "Cash Runway", 
+                "value": f"{_f(latest.get('Cash_Runway_Days')):.0f} Days",
+                "desc": "Days until cash exhaustion"
+            },
+        ],
+        "efficiency": [
+            {
+                "label": "Inv. Turnover", 
+                "value": f"{_f(latest.get('Inventory_Turnover')):.1f}x",
+                "desc": "How often stock is sold & replaced"
+            },
+            {
+                "label": "Asset Turnover", 
+                "value": f"{_f(latest.get('Asset_Turnover')):.2f}x",
+                "desc": "Revenue generation per asset unit"
+            },
+            {
+                "label": "CCC", 
+                "value": f"{_f(latest.get('Cash_Conversion_Cycle')):.0f} Days",
+                "desc": "Time to convert investment to cash"
+            },
+        ],
+        "leverage": [
+            {
+                "label": "Debt-to-Equity", 
+                "value": f"{_f(latest.get('Debt_to_Equity_Ratio')):.2f}",
+                "desc": "Total Liabilities / Shareholders Equity"
+            },
+            {
+                "label": "Interest Coverage", 
+                "value": f"{_f(latest.get('Interest_Coverage_Ratio')):.1f}x",
+                "desc": "EBITDA safety against interest exp"
+            },
+        ],
+        "aging": {
+            "ar": [
+                {"label": "0-30d", "value": _fmt_currency(_f(latest.get("AR_Aging_30")))},
+                {"label": "30-60d", "value": _fmt_currency(_f(latest.get("AR_Aging_60")))},
+                {"label": "60-90d+", "value": _fmt_currency(_f(latest.get("AR_Aging_90")))},
+            ],
+            "ap": [
+                {"label": "0-30d", "value": _fmt_currency(_f(latest.get("AP_Aging_30")))},
+                {"label": "30-60d", "value": _fmt_currency(_f(latest.get("AP_Aging_60")))},
+                {"label": "60-90d+", "value": _fmt_currency(_f(latest.get("AP_Aging_90")))},
+            ]
+        }
+    }
+
+
 # ─── Anomaly Detection ─────────────────────────────────────────────────────────
 
 def build_anomalies(latest: dict) -> list:
@@ -458,6 +528,25 @@ def build_anomalies(latest: dict) -> list:
             "bu": bu, "date": latest.get("Date")
         })
 
+    # 3. ML Pattern Analysis (CFO V6)
+    if latest.get("is_anomaly"):
+        anomalies.append({
+            "type": "ML Pattern Outlier",
+            "severity": latest.get("Risk_Severity") or "Medium",
+            "detail": "Isolation Forest detected a multi-metric outlier. The relationship between Revenue, COGS, and OpEx deviates significantly from the BU's learned historical pattern.",
+            "bu": bu, "date": latest.get("Date")
+        })
+
+    # 4. Inter-BU Transparency
+    ic_rev = _f(latest.get("IC_Elimination_AR"))
+    if ic_rev > 0:
+        anomalies.append({
+            "type": "Intercompany Sales",
+            "severity": "Low",
+            "detail": f"Identified internal revenue transfer of {_fmt_currency(ic_rev)}. Amount has been eliminated from consolidated group totals for accurate external reporting.",
+            "bu": bu, "date": latest.get("Date")
+        })
+
     return anomalies
 
 
@@ -493,17 +582,33 @@ def build_bu_leaderboard(matrix: list) -> list:
 
 def build_revenue_chart(matrix: list) -> list:
     """
-    Returns per-month chart data with confidence bands for the forecast.
+    Returns per-month chart data with multi-metric financial state signals.
     """
-    return [
-        {
+    chart_data = []
+    running_cash = 0.0
+    
+    for r in matrix:
+        ncf = _f(r.get("Net_Cash_Flow"))
+        running_cash += ncf
+        
+        actual = _f(r.get("Net_Revenue")) if r.get("Processing_Status") == "Verified" else None
+        forecast = _f(r.get("Forecast_Revenue"))
+        target = _f(r.get("Target_Revenue"))
+        variance = (actual - target) if actual is not None else (forecast - target)
+        
+        chart_data.append({
             "month":    _month(r.get("Date")),
-            "actual":   _f(r.get("Net_Revenue")) if r.get("Processing_Status") == "Verified" else None,
-            "forecast": _f(r.get("Forecast_Revenue")),
-            "target":   _f(r.get("Target_Revenue")) if _f(r.get("Target_Revenue")) > 0 else None,
-        }
-        for r in matrix
-    ]
+            "actual":   actual,
+            "forecast": forecast,
+            "target":   target,
+            "variance": variance,
+            "cash":     ncf,
+            "cum_cash": running_cash,
+            "ar":       _f(r.get("Receivables")),
+            "lower":    _f(r.get("Forecast_Lower")),
+            "upper":    _f(r.get("Forecast_Upper")),
+        })
+    return chart_data
 
 
 # ─── Margin Bridge (Waterfall) ────────────────────────────────────────────────
@@ -694,10 +799,10 @@ def aggregate_period(rows: list, agg_type: str) -> dict:
     # DSO / DPO / Inventory Days — recompute on aggregated totals
     # Formula: (Balance Sheet Ending Value / Total Flow for Period) * Days in Period
     days_in_period = 30 * len(valid_rows) if valid_rows else 30
-    dso_base = base if base > 0 else 1
-    latest["DSO"]            = (recv / dso_base) * days_in_period
-    latest["DPO"]            = (payb / (cogs if cogs > 0 else 1)) * days_in_period
-    latest["Inventory_Days"] = (inv  / (cogs if cogs > 0 else 1)) * days_in_period
+    dso_base = float(base) if base > 0 else 1.0
+    latest["DSO"]            = (float(recv) / dso_base) * days_in_period
+    latest["DPO"]            = (float(payb) / (float(cogs) if cogs > 0 else 1.0)) * days_in_period
+    latest["Inventory_Days"] = (float(inv)  / (float(cogs) if cogs > 0 else 1.0)) * days_in_period
 
     # Forecast Accuracy — period simple average over verified months only
     acc_vals = [_f(r.get("Forecast_Accuracy")) for r in valid_rows if _f(r.get("Forecast_Accuracy")) > 0]
@@ -805,8 +910,10 @@ def format_dashboard(matrix: list, time_filter: str = "MTD", mode: str = "Foreca
         "revenue_chart":   build_revenue_chart(chronological),
         "margin_bridge":   build_margin_bridge(latest),
         "variance_chart":  build_variance_chart(latest),
-        "radar_data":      build_radar_data(latest),
-        "ai_summary":      latest.get("AI_Summary", ""),
+        "radarData":      build_radar_data(latest),
+        "advancedKpis":   build_advanced_modular_kpis(latest),
+        "last_updated":   latest.get("Date"),
+        "bu_id":          latest.get("BU_ID"),
         "data_quality":    build_data_quality(latest),
         "anomalies":       build_anomalies(latest),
     }

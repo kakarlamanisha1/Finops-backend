@@ -140,7 +140,7 @@ def migrate():
                     cur.executemany(insert_sql, batch_data)
                 pg_conn.commit()
 
-        print(" [√] Elite Migration Complete. PostgreSQL is now your Golden Source.")
+        print(" [OK] Elite Migration Complete. PostgreSQL is now your Golden Source.")
 
     except Exception as e:
         print(f" [!] CRITICAL MIGRATION ERROR: {e}")
