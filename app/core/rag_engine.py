@@ -567,8 +567,18 @@ Please summarize the financial performance based on these metrics.
             anomalies = context.get("anomalies", [])
             scenario = context.get("scenario", {})
             
+            mod_signals = context.get("modular_signals", {})
+            
             ctx_str = f"BUSINESS UNIT: {masked_bu}\n\n"
             ctx_str += "CURRENT KPIs:\n" + json.dumps(kpis, indent=2) + "\n\n"
+            
+            if mod_signals:
+                ctx_str += "DOMAIN INTELLIGENCE (PRE-CALCULATED):\n"
+                ctx_str += f"- Trust Score: {mod_signals.get('trust', {}).get('score', 0)}/100\n"
+                ctx_str += f"- Cash Flow Status: {mod_signals.get('cash', {}).get('status', 'N/A')}\n"
+                ctx_str += f"- DSO: {mod_signals.get('ar', {}).get('dso', 0)} days\n"
+                ctx_str += f"- Recommended Actions: {json.dumps(mod_signals.get('actions', []), indent=2)}\n\n"
+
             if risks: ctx_str += "ACTIVE RISKS:\n" + json.dumps(risks, indent=2) + "\n\n"
             if anomalies: ctx_str += "DETECTED ANOMALIES:\n" + json.dumps(anomalies, indent=2) + "\n\n"
             if scenario.get("scenario"): ctx_str += "SCENARIO IMPACT:\n" + json.dumps(scenario["scenario"], indent=2) + "\n"

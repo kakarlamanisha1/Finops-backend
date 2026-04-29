@@ -141,14 +141,25 @@ class GraphEmailMonitor:
             delta_link = self._load_delta_link()
 
             if delta_link:
-                url = delta_link
-                logger.info(" [Graph] Syncing incrementally (Delta)...")
+                # 🛡️ HEALING: Validate URL to prevent null-byte corruption or invalid schemes
+                if not str(delta_link).startswith("https://") or "\x00" in str(delta_link):
+                    logger.warning(" [Graph] Detected corrupted delta link. Deleting and restarting sync...")
+                    if os.path.exists(DELTA_FILE):
+                        os.remove(DELTA_FILE)
+                    url = f"{GRAPH_BASE_URL}/users/{self.user_email}/mailFolders/inbox/messages/delta"
+                else:
+                    url = delta_link
+                    logger.info(" [Graph] Syncing incrementally (Delta)...")
             else:
                 url = f"{GRAPH_BASE_URL}/users/{self.user_email}/mailFolders/inbox/messages/delta"
                 logger.info(" [Graph] Starting initial mailbox sync...")
 
             messages = []
             while url:
+                # Extra safety check inside the loop
+                if not str(url).startswith("https://"):
+                    logger.error(f" [!] Aborting sync due to invalid URL: {url}")
+                    break
                 response = requests.get(url, headers=headers)
                 if response.status_code != 200:
                     logger.error(f" [!] Graph API error: {response.text}")
@@ -202,8 +213,8 @@ class GraphEmailMonitor:
             subject = m.get("subject", "No Subject")
             sender = m.get("from", {}).get("emailAddress", {}).get("address", "Unknown Sender")
             
-            if not m.get("hasAttachments", False) and "force" not in subject.lower():
-                logger.info(f"   [Skip: No Attachment] '{subject}' from {sender}")
+            if not m.get("hasAttachments", False):
+                logger.info(f"   [Skip] '{subject}' from {sender} (No attachments)")
             else:
                 work_list.append(m)
 
@@ -239,13 +250,14 @@ class GraphEmailMonitor:
                 logger.info(f"   [BLOCKED: UNAUTHORIZED SENDER] '{raw_subject}' from {sender}.")
                 continue
 
-            # 🛡️ GATE 1: SUBJECT FILTER (Expanded for Tests)
+            # 🛡️ GATE 1: STRICT SUBJECT FILTER (ELITE FINANCE ONLY)
             finance_keywords = [
                 "p&l", "ebitda", "revenue", "profit", "invoice", "bu ", "finops",
                 "budget", "forecast", "expense", "receipt", "ledger", "statement",
-                "balance", "cash flow", "target", "projection", "actuals",
-                "variance", "payable", "receivable", "payroll", "tax", "finance",
-                "financial", "update", "data", "monthly", "test", "upload" # Added sensitivity
+                "balance", "cash flow", "ebitda", "target", "projection", "actuals",
+                "variance", "p&l", "payable", "receivable", "payroll", "tax", "finance",
+                "financial", "data", "monthly", "weekly", "quarterly",
+                "sales", "business"
             ]
             
             subject_lower = raw_subject.lower()

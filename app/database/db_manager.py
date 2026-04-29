@@ -91,6 +91,13 @@ class DatabaseManager:
                 cur.execute(sql, params)
                 conn.commit()
 
+    def execute_query_fetch(self, sql: str, params: tuple = None) -> List[tuple]:
+        """Execute a SELECT query and return all results."""
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(sql, params)
+                return cur.fetchall()
+
     def _init_db(self):
         """Initializes the core control tables (Registry, History, Ingestion Queue)."""
         logger.info(f" [DB] Initializing PostgreSQL Store: {self.db_name}@{self.host}")
@@ -285,6 +292,29 @@ class DatabaseManager:
                         forecast_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     )
                 """)
+
+                # 9. Recommendations (Decision Intelligence)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS recommendations (
+                        id SERIAL PRIMARY KEY,
+                        bu_id TEXT NOT NULL,
+                        category TEXT,
+                        priority TEXT,
+                        insight TEXT,
+                        action TEXT,
+                        impact TEXT,
+                        confidence NUMERIC(4, 2) DEFAULT 0.0,
+                        roi NUMERIC(10, 2) DEFAULT 0.0,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """)
+                # Migration: Add columns if they don't exist
+                cur.execute("ALTER TABLE recommendations ADD COLUMN IF NOT EXISTS confidence NUMERIC(4, 2) DEFAULT 0.0")
+                cur.execute("ALTER TABLE recommendations ADD COLUMN IF NOT EXISTS roi NUMERIC(10, 2) DEFAULT 0.0")
+
+                # 10. Database Views for RAG and Frontend Compatibility
+                cur.execute("CREATE OR REPLACE VIEW group_insights_view AS SELECT * FROM group_insights")
+                cur.execute("CREATE OR REPLACE VIEW group_forecasts_view AS SELECT * FROM group_forecasts")
 
                 conn.commit()
                 logger.info(" [DB] Core Intelligence & Advanced Modular Tables Verified.")

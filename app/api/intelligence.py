@@ -1,4 +1,5 @@
 from fastapi import APIRouter, HTTPException
+from datetime import datetime
 from typing import Dict, Any
 from app.core.pipeline import FinancialPipeline
 from app.database.db_manager import DatabaseManager
@@ -68,12 +69,17 @@ async def get_formatted_dashboard(bu_name: str, mode: str = "Forecast", time_fil
             all_records = aggregator.get_global_dashboard()
             # If mode is Actual, filter out projections
             if mode.lower() == "actual":
-                all_records = [r for r in all_records if r.get('Processing_Status') == 'Verified']
+                today = datetime.now().strftime('%Y-%m-%d')
+                all_records = [r for r in all_records if r.get('Processing_Status') == 'Verified' and str(r.get('Date')) <= today]
         else:
             # [SINGLE BU MODE] Normal fetch
             historical = db.fetch_insights(bu_name)
-            projections = [] if mode.lower() == "actual" else db.fetch_forecasts(bu_name)
-            all_records = historical + projections
+            if mode.lower() == "actual":
+                today = datetime.now().strftime('%Y-%m-%d')
+                all_records = [r for r in historical if str(r.get('Date')) <= today]
+            else:
+                projections = db.fetch_forecasts(bu_name)
+                all_records = historical + projections
 
         # Merge and sort (Newest first)
         all_records.sort(key=lambda x: str(x.get('Date', '')), reverse=True)
@@ -280,6 +286,19 @@ async def get_ai_predictions(bu_name: str, context: Dict = None):
     if bu_name.lower() != "all bu":
         bu_name = bu_name.replace(" ", "_")
     try:
+        # ─── NEW: Hybrid Intelligence Injection ───────────────────
+        # We enrich the RAG context with pre-calculated modular signals
+        # (Cash, AR, AP, Trust, Decision) so the LLM doesn't have to guess.
+        try:
+            from app.core.engines.master_engine import MasterIntelligence
+            master = MasterIntelligence()
+            intel = master.run_analysis(bu_name)
+            
+            if not context: context = {}
+            context["modular_signals"] = intel
+        except Exception as e:
+            print(f" [!] Modular Injection Warning: {e}")
+            
         report = rag_engine.generate_ai_predictions(bu_name, context or {})
         return {
             "bu": bu_name,

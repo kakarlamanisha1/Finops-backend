@@ -8,6 +8,8 @@ Routes:
   GET /modules/cash/{bu_name} → CASH: Inflows, Outflows, Net Cash, runway
 """
 
+import math
+import logging
 from fastapi import APIRouter, HTTPException
 from app.database.db_manager import DatabaseManager
 from collections import defaultdict
@@ -15,11 +17,15 @@ from datetime import date, datetime
 
 router = APIRouter(prefix="/modules", tags=["Modules"])
 db = DatabaseManager()
+logger = logging.getLogger("ModulesAPI")
 
 
 def _safe_float(v, default=0.0):
     try:
-        return float(v) if v is not None else default
+        val = float(v) if v is not None else default
+        if math.isnan(val):
+            return default
+        return val
     except (TypeError, ValueError):
         return default
 
@@ -377,4 +383,39 @@ async def get_cash_module(bu_name: str):
         }
     except Exception as e:
         import traceback; traceback.print_exc()
+        raise HTTPException(status_code=500, detail=str(e))
+
+@router.get("/decisions/{bu_name}")
+async def get_decisions(bu_name: str):
+    bu_name = _normalize_bu(bu_name)
+    try:
+        # We fetch from the new recommendations table
+        if bu_name == "All BU":
+            sql = "SELECT * FROM recommendations ORDER BY created_at DESC LIMIT 20"
+            rows = db.execute_query_fetch(sql)
+        else:
+            sql = "SELECT * FROM recommendations WHERE bu_id = %s ORDER BY created_at DESC LIMIT 10"
+            rows = db.execute_query_fetch(sql, (bu_name,))
+        
+        if not rows:
+            return {"bu": bu_name, "decisions": [], "has_data": False}
+
+        return {
+            "bu": bu_name,
+            "decisions": [
+                {
+                    "category": r[2],
+                    "priority": r[3],
+                    "insight": r[4],
+                    "action": r[5],
+                    "impact": r[6],
+                    "confidence": float(r[7] or 0),
+                    "roi": float(r[8] or 0),
+                    "timestamp": r[9].isoformat() if isinstance(r[9], (date, datetime)) else str(r[9])
+                } for r in rows
+            ],
+            "has_data": True
+        }
+    except Exception as e:
+        logger.error(f" [API] Decisions fetch failed for {bu_name}: {e}")
         raise HTTPException(status_code=500, detail=str(e))

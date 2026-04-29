@@ -4,6 +4,7 @@ import numpy as np
 from decimal import Decimal
 from app.database.db_manager import DatabaseManager
 from app.core.forecasting_engine import XGBoostForecaster
+from app.core.decision_engine import DecisionEngine
 
 _db = DatabaseManager()
 
@@ -241,5 +242,11 @@ class IntelligenceEngine:
 
         if verified: _db.upsert_insights(self.bu_name, verified)
         if projected: _db.upsert_forecasts(self.bu_name, projected)
+
+        # 7. Decision Intelligence (Phase 5)
+        print(f" [Engine] Generating Strategic Decisions for '{self.bu_name}'...")
+        de = DecisionEngine()
+        recs = de.generate_recommendations(self.bu_name, forecast_df)
+        de.save_recommendations(recs)
 
         return len(verified)
