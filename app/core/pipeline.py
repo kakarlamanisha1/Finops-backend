@@ -7,6 +7,10 @@ from datetime import datetime
 from app.database.db_manager import DatabaseManager
 from app.core.intelligence_engine import IntelligenceEngine
 from app.core.doc_processor import DocProcessor
+from app.core.router import (
+    detect_module, confidence_check, validate_schema, 
+    deduplicate, load_mapping_store, apply_mapping
+)
 
 # Configure Logger for Pipeline
 logger = logging.getLogger(__name__)
@@ -16,7 +20,7 @@ db = DatabaseManager()
 class FinancialPipeline:
     def __init__(self):
         self.processor = DocProcessor()
-        # Elite Adaptive Schema: Enterprise Variations for Golden Schema Mapping
+        self.mapping_store = load_mapping_store()
         self.adaptive_schema = {
             'Date': ['date', 'invoice date', 'period', 'month', 'transaction date', 'billing date'],
             'BU_ID': ['bu id', 'dept id', 'store code', 'branch code'],
@@ -74,22 +78,6 @@ class FinancialPipeline:
         except:
             return 0.0
 
-    def _detect_module(self, df: pd.DataFrame, file_path: str = "") -> str:
-        name = os.path.basename(file_path).lower() if file_path else ""
-        cols = " ".join([str(c).lower() for c in df.columns])
-
-        if "target" in name or "target_revenue" in cols:
-            return "TARGET"
-        elif "ar" in name or "invoice" in cols:
-            return "AR"
-        elif "ap" in name or "vendor" in cols:
-            return "AP"
-        elif "cash" in name or "transaction_type" in cols:
-            return "CASH"
-        elif "gl" in name or "account_name" in cols:
-            return "GL"
-        else:
-            return "GL"
 
     def _ensure_metadata(self, df: pd.DataFrame, file_path: str = None) -> pd.DataFrame:
         """Ensures Date and BU identifiers exist via smart fallback and filename hints."""
@@ -203,36 +191,46 @@ class FinancialPipeline:
         return records
 
     def run(self, file_path: str) -> dict:
-        """End-to-End ingestion with Multi-Tab Adaptive Routing."""
+        """End-to-End ingestion with Enterprise Adaptive Routing."""
         if not os.path.exists(file_path): raise FileNotFoundError(file_path)
 
         raw_data = self.processor.process(file_path)
         if not raw_data: return {"total": 0, "bus": []}
 
         full_df = pd.DataFrame(raw_data)
-        
-        # Determine if we have multi-tab data
         sheets = full_df["Sheet_Name"].unique() if "Sheet_Name" in full_df.columns else ["default"]
-        
         results = {"total": 0, "bus": set(), "modules": set()}
         
         for sheet in sheets:
-            # Filter data for this specific sheet/tab
-            if sheet == "default":
-                df = full_df.copy()
-            else:
-                df = full_df[full_df["Sheet_Name"] == sheet].copy()
-            
+            df = full_df[full_df["Sheet_Name"] == sheet].copy() if sheet != "default" else full_df.copy()
             if df.empty: continue
             
-            df = self._ensure_metadata(df, file_path)
-            module = self._detect_module(df, file_path)
-            results["modules"].add(module)
-            print(f" [V6 Router] Tab '{sheet}' -> Detected Module: {module}")
+            # 1. APPLY LEARNING MEMORY (Mapping)
+            df = apply_mapping(df, self.mapping_store)
+            
+            # 2. DETECTION & CONFIDENCE
+            module, confidence = detect_module(sheet, df)
+            decision = confidence_check(module, confidence)
+            
+            logger.info(f" [Router] {sheet} -> {module} (Confidence: {confidence}) -> Decision: {decision}")
+            
+            if decision == "REJECT":
+                logger.warning(f" [Router] Sheet '{sheet}' rejected due to low confidence ({confidence})")
+                continue
 
-            # Transform and Route
-            updated_bus = list(df["BU_Name"].unique())
-            results["bus"].update(updated_bus)
+            # 3. SCHEMA VALIDATION
+            missing = validate_schema(df, module)
+            if missing:
+                logger.warning(f" [Router] Sheet '{sheet}' identified as {module} but missing critical columns: {missing}")
+                # We still attempt to process, but log the warning
+            
+            # 4. METADATA & DEDUPLICATION
+            df = self._ensure_metadata(df, file_path)
+            df = deduplicate(df, module)
+            
+            # 5. ROUTE TO DB
+            results["modules"].add(module)
+            results["bus"].update(list(df["BU_Name"].unique()))
             results["total"] += len(df)
 
             if module == "TARGET":
@@ -251,13 +249,12 @@ class FinancialPipeline:
                 records = self.transform_gl(df, file_path)
                 db.upsert_gl(records)
 
-        # 4. Global Analysis (Once per unique BU after all tabs are consolidated)
-        if module != "TARGET":
+        # 6. Global Analysis Trigger
+        has_data = any(m != "TARGET" for m in results["modules"])
+        if has_data:
             for bu in results["bus"]:
-                try:
-                    self.analyse_business(bu)
-                except Exception as e:
-                    print(f" [V6 Engine] Analysis failed for '{bu}': {e}")
+                try: self.analyse_business(bu)
+                except Exception as e: logger.error(f" [V6 Engine] Analysis failed for '{bu}': {e}")
 
         return {"total": results["total"], "bus": list(results["bus"]), "modules": list(results["modules"])}
 
@@ -275,47 +272,71 @@ class FinancialPipeline:
     def ingest_raw_records(self, raw_data: list) -> dict:
         """
         STAGE 1 (Email Entry Point):
-        Accepts raw extracted records (from DocProcessor), applies V6 Smart Routing.
+        Accepts raw extracted records, applies Enterprise Adaptive Routing per Sheet.
         """
-        if not raw_data:
-            return {"total": 0, "bus": []}
+        if not raw_data: return {"total": 0, "bus": []}
 
-        # 1. Prepare Data
-        df = pd.DataFrame(raw_data)
-        source = raw_data[0].get("_source_file", "email_attachment") if raw_data else "email_attachment"
-        df = self._ensure_metadata(df, source)
+        full_df = pd.DataFrame(raw_data)
+        source = raw_data[0].get("_source_file", "email_attachment")
         
-        # 2. Module Detection
-        module = self._detect_module(df, source)
-        print(f" [V6 Email] Detected Module: {module} from Email payload ({source})")
+        sheets = full_df["Sheet_Name"].unique() if "Sheet_Name" in full_df.columns else ["default"]
+        results = {"total": 0, "bus": set(), "modules": set()}
 
-        # 3. Transform and Route
-        updated_bus = list(df["BU_Name"].unique())
-        if module == "TARGET":
-            records = self.transform_target(df, "email_ingestion")
-            db.upsert_targets(records)
-        elif module == "AR":
-            records = self.transform_ar(df, "email_ingestion")
-            db.upsert_ar(records)
-        elif module == "AP":
-            records = self.transform_ap(df, "email_ingestion")
-            db.upsert_ap(records)
-        elif module == "CASH":
-            records = self.transform_cash(df, "email_ingestion")
-            db.upsert_cash(records)
-        else:
-            records = self.transform_gl(df, "email_ingestion")
-            db.upsert_gl(records)
+        for sheet in sheets:
+            df = full_df[full_df["Sheet_Name"] == sheet].copy() if sheet != "default" else full_df.copy()
+            if df.empty: continue
+            
+            # 1. APPLY LEARNING MEMORY (Mapping)
+            df = apply_mapping(df, self.mapping_store)
+            
+            # 2. DETECTION & CONFIDENCE
+            module, confidence = detect_module(sheet, df)
+            decision = confidence_check(module, confidence)
+            
+            logger.info(f" [Email Router] {sheet} -> {module} (Confidence: {confidence}) -> Decision: {decision}")
+            
+            if decision == "REJECT":
+                logger.warning(f" [Email Router] Sheet '{sheet}' rejected due to low confidence ({confidence})")
+                continue
 
-        # 4. Global Analysis
-        if module != "TARGET":
-            for bu in updated_bus:
-                try:
-                    self.analyse_business(bu)
-                except Exception as e:
-                    print(f" [V6 Engine] Analysis failed for '{bu}': {e}")
+            # 3. SCHEMA VALIDATION
+            missing = validate_schema(df, module)
+            if missing:
+                logger.warning(f" [Email Router] Sheet '{sheet}' missing critical columns: {missing}")
 
-        return {"total": len(df), "bus": updated_bus, "module": module}
+            # 4. METADATA & DEDUPLICATION
+            df = self._ensure_metadata(df, source)
+            df = deduplicate(df, module)
+            
+            # 5. ROUTE TO DB
+            results["modules"].add(module)
+            results["bus"].update(list(df["BU_Name"].unique()))
+            results["total"] += len(df)
+
+            if module == "TARGET":
+                records = self.transform_target(df, source)
+                db.upsert_targets(records)
+            elif module == "AR":
+                records = self.transform_ar(df, source)
+                db.upsert_ar(records)
+            elif module == "AP":
+                records = self.transform_ap(df, source)
+                db.upsert_ap(records)
+            elif module == "CASH":
+                records = self.transform_cash(df, source)
+                db.upsert_cash(records)
+            else:
+                records = self.transform_gl(df, source)
+                db.upsert_gl(records)
+
+        # 6. Final Analysis Trigger
+        has_data = any(m != "TARGET" for m in results["modules"])
+        if has_data:
+            for bu in results["bus"]:
+                try: self.analyse_business(bu)
+                except Exception as e: logger.error(f" [V6 Engine] Analysis failed for '{bu}': {e}")
+
+        return {"total": results["total"], "bus": list(results["bus"]), "modules": list(results["modules"])}
 
     def analyse_business(self, bu_name: str) -> int:
         engine = IntelligenceEngine(bu_name)

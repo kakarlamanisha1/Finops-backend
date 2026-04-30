@@ -1,0 +1,13 @@
+{
+  "sales value": "Net_Revenue",
+  "cust name": "Customer_Name",
+  "inv no": "Invoice_Number",
+  "vendor id": "Vendor_Name",
+  "bill amt": "Amount",
+  "total revenue": "Net_Revenue",
+  "account code": "Account_Code",
+  "account name": "Account_Name",
+  "bank description": "Description",
+  "inflow": "Amount",
+  "receipts": "Amount"
+}

@@ -390,11 +390,11 @@ async def get_decisions(bu_name: str):
     bu_name = _normalize_bu(bu_name)
     try:
         # We fetch from the new recommendations table
-        if bu_name == "All BU":
-            sql = "SELECT * FROM recommendations ORDER BY created_at DESC LIMIT 20"
+        if bu_name.lower() == "all bu":
+            sql = "SELECT category, priority, insight, action, impact, confidence, roi, created_at FROM recommendations ORDER BY created_at DESC LIMIT 20"
             rows = db.execute_query_fetch(sql)
         else:
-            sql = "SELECT * FROM recommendations WHERE bu_id = %s ORDER BY created_at DESC LIMIT 10"
+            sql = "SELECT category, priority, insight, action, impact, confidence, roi, created_at FROM recommendations WHERE bu_id = %s ORDER BY created_at DESC LIMIT 10"
             rows = db.execute_query_fetch(sql, (bu_name,))
         
         if not rows:
@@ -404,14 +404,14 @@ async def get_decisions(bu_name: str):
             "bu": bu_name,
             "decisions": [
                 {
-                    "category": r[2],
-                    "priority": r[3],
-                    "insight": r[4],
-                    "action": r[5],
-                    "impact": r[6],
-                    "confidence": float(r[7] or 0),
-                    "roi": float(r[8] or 0),
-                    "timestamp": r[9].isoformat() if isinstance(r[9], (date, datetime)) else str(r[9])
+                    "category": r[0],
+                    "priority": r[1],
+                    "insight": r[2],
+                    "action": r[3],
+                    "impact": r[4],
+                    "confidence": float(r[5] or 0),
+                    "roi": float(r[6] or 0),
+                    "timestamp": r[7].isoformat() if isinstance(r[7], (date, datetime)) else str(r[7])
                 } for r in rows
             ],
             "has_data": True
