@@ -586,7 +586,7 @@ class DatabaseManager:
         with self._conn() as conn:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute("""
-                    SELECT * FROM _ingestion_history 
+                    SELECT * FROM Email_data_Extracter 
                     ORDER BY processed_at DESC 
                     LIMIT %s
                 """, (limit,))
