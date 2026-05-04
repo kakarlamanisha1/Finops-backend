@@ -32,6 +32,7 @@ INSIGHTS_COLUMNS = [
     "Debt_to_Equity_Ratio", "Interest_Coverage_Ratio", "Debt_Service_Coverage_Ratio",
     "Effective_Tax_Rate", "Tax_Payable", "Tax_Provision",
 
+
     "Receivables", "Payables", "Inventory", "Working_Capital", "DSO", "DPO", "DIO",
     "Customer_Count", "Active_Customers", "Churn_Rate_Percentage",
     "AR_Aging_30", "AR_Aging_60", "AR_Aging_90", "Collection_Efficiency_Pct",
@@ -165,7 +166,7 @@ class DatabaseManager:
                         Date DATE,
                         BU_Name TEXT,
                         Target_Revenue NUMERIC(18, 2),
-                        Target_EBITDA NUMERIC(18, 2),
+                        EBITDA NUMERIC(18, 2),
                         Target_Cash NUMERIC(18, 2),
                         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                         PRIMARY KEY (Date, BU_Name)
@@ -359,11 +360,11 @@ class DatabaseManager:
         """Upserts financial targets (AOP) for BUs."""
         if not records: return
         sql = """
-            INSERT INTO targets ("date", "bu_name", "target_revenue", "target_ebitda", "target_cash")
-            VALUES (%(date)s, %(bu_id)s, %(target_revenue)s, %(target_ebitda)s, %(target_cash)s)
+            INSERT INTO targets ("date", "bu_name", "target_revenue", "ebitda", "target_cash")
+            VALUES (%(date)s, %(bu_id)s, %(target_revenue)s, %(ebitda)s, %(target_cash)s)
             ON CONFLICT ("date", "bu_name") DO UPDATE SET
                 "target_revenue" = EXCLUDED.target_revenue,
-                "target_ebitda" = EXCLUDED.target_ebitda,
+                "ebitda" = EXCLUDED.target_ebitda,
                 "target_cash" = EXCLUDED.target_cash,
                 created_at = CURRENT_TIMESTAMP
         """
