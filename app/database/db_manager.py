@@ -364,7 +364,7 @@ class DatabaseManager:
             VALUES (%(date)s, %(bu_id)s, %(target_revenue)s, %(ebitda)s, %(target_cash)s)
             ON CONFLICT ("date", "bu_name") DO UPDATE SET
                 "target_revenue" = EXCLUDED.target_revenue,
-                "ebitda" = EXCLUDED.target_ebitda,
+                "ebitda" = EXCLUDED.ebitda,
                 "target_cash" = EXCLUDED.target_cash,
                 created_at = CURRENT_TIMESTAMP
         """
