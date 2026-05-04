@@ -73,9 +73,18 @@ class RagEngine:
                 result["thought_steps"] = thought_steps
                 return result
 
-        # 2. Intent Detection (The only place LLM is loose)
+        # 2. Intent Detection & Entity Resolution
         intent = self.intent_agent.detect(question)
         entity = self._resolve_entity(question)
+        
+        # --- HALLUCINATION CIRCUIT BREAKER ---
+        if entity == "UNKNOWN" and intent != "CONVERSATIONAL":
+            return {
+                "answer": "I am authorized to provide financial intelligence only for Zamil Group and its registered Business Units. I don't have records for the entity mentioned in your query.",
+                "status": "unauthorized_entity",
+                "performance": {"latency_ms": round((time.perf_counter() - start_time) * 1000, 2)}
+            }
+
         thought_steps.append({"step": 1, "title": "Intent & Entity", "detail": f"Goal: {intent} | Target: {entity}"})
 
         # 2. Conversational Guard (Greetings/Help)
@@ -88,10 +97,15 @@ class RagEngine:
         thought_steps.append({"step": 2, "title": "Query Planner", "detail": f"Plan: {intent} | Time: {time_clause or 'All Time'}"})
 
         # 4. Data Retrieval
-        results, _ = self._execute_query(sql)
+        try:
+            results, _ = self._execute_query(sql)
+        except Exception as e:
+            logger.error(f" [RAG] SQL Execution failed: {e}")
+            results = []
+
         if not results:
             return {
-                "answer": f"Zamil Records Check: I searched for '{entity}' data, but no matching financial records were found for this request.",
+                "answer": f"I searched the {self.company_name} records for '{entity if entity != 'ZAMIL_GROUP' else 'Group'}' data, but no matching financial records were found for this specific query.",
                 "status": "no_data",
                 "performance": {"latency_ms": round((time.perf_counter() - start_time) * 1000, 2)}
             }
@@ -147,10 +161,16 @@ class RagEngine:
         # If entity is a group/parent, fetch all child IDs recursively
         if entity == "ZAMIL_GROUP":
             target_ids = self.db.fetch_recursive_children("ZAMIL_GROUP")
+            if not target_ids:
+                # Fallback to all active IDs if Group itself isn't in registry
+                target_ids = self.db.get_all_bu_ids()
+            
             if len(target_ids) > 1:
                 id_filter = f"IN {tuple(target_ids)}"
-            else:
+            elif len(target_ids) == 1:
                 id_filter = f"= '{target_ids[0]}'"
+            else:
+                id_filter = "IS NOT NULL" # Broad fallback
         else:
             id_filter = f"= '{entity}'"
 
@@ -335,13 +355,25 @@ Question: {question}
             alias = name.lower().replace("zamil_", "").replace("zamil", "").replace("_", " ").strip()
             bu_map[alias] = self.db.resolve_bu_id(name)
 
-        # 2. Match against query
+        # 2. Match against query (Fuzzy/Keyword)
+        # Check for Group-wide keywords first
+        group_keywords = ["all", "group", "company", "organization", "total", "overall", "consolidated", "zamil"]
+        if any(word in q for word in group_keywords):
+            return "ZAMIL_GROUP"
+
+        # Check for specific BUs
+        best_match = None
         for alias, bu_id in bu_map.items():
             if alias in q and len(alias) > 3:
-                return bu_id
+                # Prioritize longer matches (e.g. 'manufacturing' over 'man')
+                if not best_match or len(alias) > len(best_match[0]):
+                    best_match = (alias, bu_id)
+        
+        if best_match:
+            return best_match[1]
                 
-        # 3. Default to Group Level
-        return "ZAMIL_GROUP"
+        # 3. NO MATCH FOUND -> Avoid Hallucination
+        return "UNKNOWN"
 
     def _sanitize_data(self, data: Any) -> Any:
         from decimal import Decimal

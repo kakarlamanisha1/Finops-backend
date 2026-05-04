@@ -51,6 +51,23 @@ def _fmt(v: float) -> str:
     return f"{sign}${abs_v/1_000:.1f}K"
 
 
+def _get_anchor_date(rows: list) -> date:
+    """Finds the latest date in the rows to use as the 'Today' anchor for aging analysis."""
+    dates = []
+    for r in rows:
+        d = r.get("due_date") or r.get("date")
+        if not d:
+            continue
+        if isinstance(d, (date, datetime)):
+            dates.append(d if isinstance(d, date) else d.date())
+        else:
+            try:
+                dates.append(datetime.strptime(str(d)[:10], "%Y-%m-%d").date())
+            except (ValueError, TypeError):
+                pass
+    return max(dates) if dates else date.today()
+
+
 # ─── GL Module ─────────────────────────────────────────────────────────────────
 
 @router.get("/gl/{bu_name}")
@@ -58,7 +75,7 @@ async def get_gl_module(bu_name: str):
     bu_name = _normalize_bu(bu_name)
     try:
         if bu_name == "All BU":
-            all_bus = [b for b in db.list_bus() if b.lower() not in ("finsight_general", "global_ingestion")]
+            all_bus = db.get_all_bu_ids()
             rows = []
             for b in all_bus:
                 rows.extend(db.fetch_gl(b))
@@ -145,7 +162,7 @@ async def get_ar_module(bu_name: str):
     bu_name = _normalize_bu(bu_name)
     try:
         if bu_name == "All BU":
-            all_bus = [b for b in db.list_bus() if b.lower() not in ("finsight_general", "global_ingestion")]
+            all_bus = db.get_all_bu_ids()
             rows = []
             for b in all_bus:
                 rows.extend(db.fetch_ar(b))
@@ -155,7 +172,8 @@ async def get_ar_module(bu_name: str):
         if not rows:
             return {"bu": bu_name, "summary": {}, "aging": [], "by_month": [], "has_data": False}
 
-        today = date.today()
+        # Dynamic Anchor: Use latest data date as 'Today' for meaningful aging
+        today = _get_anchor_date(rows)
         total_receivables = sum(_safe_float(r.get("amount")) for r in rows)
         paid = sum(_safe_float(r.get("amount")) for r in rows if str(r.get("status", "")).upper() == "PAID")
         pending = total_receivables - paid
@@ -230,7 +248,7 @@ async def get_ap_module(bu_name: str):
     bu_name = _normalize_bu(bu_name)
     try:
         if bu_name == "All BU":
-            all_bus = [b for b in db.list_bus() if b.lower() not in ("finsight_general", "global_ingestion")]
+            all_bus = db.get_all_bu_ids()
             rows = []
             for b in all_bus:
                 rows.extend(db.fetch_ap(b))
@@ -240,7 +258,8 @@ async def get_ap_module(bu_name: str):
         if not rows:
             return {"bu": bu_name, "summary": {}, "aging": [], "by_vendor": [], "by_month": [], "has_data": False}
 
-        today = date.today()
+        # Dynamic Anchor: Use latest data date as 'Today' for meaningful aging
+        today = _get_anchor_date(rows)
         total_payables = sum(_safe_float(r.get("amount")) for r in rows)
         paid = sum(_safe_float(r.get("amount")) for r in rows if str(r.get("status", "")).upper() == "PAID")
         pending = total_payables - paid
@@ -321,7 +340,7 @@ async def get_cash_module(bu_name: str):
     bu_name = _normalize_bu(bu_name)
     try:
         if bu_name == "All BU":
-            all_bus = [b for b in db.list_bus() if b.lower() not in ("finsight_general", "global_ingestion")]
+            all_bus = db.get_all_bu_ids()
             rows = []
             for b in all_bus:
                 rows.extend(db.fetch_cash(b))
