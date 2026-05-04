@@ -315,10 +315,17 @@ Question: {question}
                 })
             )
             raw_gen = json.loads(response.get('body').read())['generation'].strip()
-            # Basic JSON extraction if LLM adds fluff
+            
+            # Robust JSON extraction (handles markdown blocks and noise)
             match = re.search(r'\{.*\}', raw_gen, re.DOTALL)
             if match:
-                return json.loads(match.group(0))
+                try:
+                    # strict=False allows control characters like newlines in strings
+                    return json.loads(match.group(0), strict=False)
+                except json.JSONDecodeError:
+                    # Fallback: if JSON fails, return narrative as string
+                    return {"narrative": raw_gen, "predictions": []}
+            
             return {"narrative": raw_gen, "predictions": []}
         except Exception as e:
             logger.error(f" [RAG] AI Predictions failed: {e}")

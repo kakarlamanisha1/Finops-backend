@@ -26,65 +26,115 @@ def _safe_float(v, default=0.0):
 @router.get("/advanced")
 async def get_advanced_benchmarking():
     try:
-        bus = db.list_bus()
+        # Fetch both ID and Name to correctly query the database
+        bu_records = db.execute_query_fetch("SELECT bu_id, bu_name FROM dim_business_units")
         # Filter out system tables
-        bus = [b for b in bus if b.lower() not in ("finsight_general", "global_ingestion")]
+        bu_records = [r for r in bu_records if r[1].lower() not in ("finsight_general", "global_ingestion", "zamil group")]
         
         benchmarks = []
         radar_series = []
-        
-        # 1. Gather Basic KPIs for each BU
-        for bu in bus:
-            # Fix: fetch_insights doesn't take limit= argument
-            insights = db.fetch_insights(bu)
+        raw_bu_data = []  # Collect raw values first, normalize relative to group after
+
+
+        # 1. Gather Basic KPIs for each BU (first pass — collect raw values)
+        for bu_id, bu_name in bu_records:
+            insights = db.fetch_insights(bu_id)
             if not insights:
                 continue
             
             latest = insights[0]
             
-            # Normalize scores for Radar (0-100)
-            rev_score = min(100, _safe_float(latest.get("Revenue_vs_Target_Percentage"), 0))
-            profit_score = min(100, _safe_float(latest.get("Net_Profit_Percentage"), 0) * 4) # Assume 25% is max profit
-            liquidity_score = min(100, _safe_float(latest.get("Current_Ratio"), 0) * 40) # Assume 2.5 is max
-            efficiency_score = 100 - min(100, _safe_float(latest.get("Expense_to_Rev_Percentage"), 50))
-            forecast_score = _safe_float(latest.get("Forecast_Accuracy"), 80)
+            net_revenue      = _safe_float(latest.get("Net_Revenue"), 0)
+            net_profit_pct   = _safe_float(latest.get("Net_Profit_Percentage"), 0)
+            current_ratio    = _safe_float(latest.get("Current_Ratio"), 0)
+            expense_pct      = _safe_float(latest.get("Expense_to_Rev_Percentage"), 50)
+            forecast_acc     = _safe_float(latest.get("Forecast_Accuracy"), 80)
+            rev_growth       = _safe_float(latest.get("Revenue_Growth_Percentage"), 0)
             
-            rev_growth = _safe_float(latest.get("Revenue_Growth_Percentage"), 0)
-            forecast_acc = _safe_float(latest.get("Forecast_Accuracy"), 0)
-            
-            benchmarks.append({
-                "name": bu,
-                "revenue": latest.get("Net_Revenue"),
-                "profit": latest.get("Net_Profit"),
-                "score": _safe_float(latest.get("Revenue_vs_Target_Percentage")),
-                "trend": f"{rev_growth:+.1f}%",
-                "accuracy": f"{forecast_acc:.1f}%"
+            raw_bu_data.append({
+                "bu_name":     bu_name,
+                "revenue":     net_revenue,
+                "profit":      latest.get("Net_Profit"),
+                "profit_pct":  net_profit_pct,
+                "current_ratio": current_ratio,
+                "expense_pct": expense_pct,
+                "forecast_acc": forecast_acc,
+                "rev_growth":  rev_growth,
+                "accuracy_str": f"{forecast_acc:.1f}%",
+                "rev_vs_target": _safe_float(latest.get("Revenue_vs_Target_Percentage"), 0),
             })
-            
+
+        if not raw_bu_data:
+            return {"bus": [], "radar_series": [], "inter_bu_links": [], "semantic_insights": []}
+
+        # 2. Compute group-level min/max for relative normalization
+        revenues       = [d["revenue"]      for d in raw_bu_data]
+        profit_pcts    = [d["profit_pct"]   for d in raw_bu_data]
+        current_ratios = [d["current_ratio"] for d in raw_bu_data]
+        expense_pcts   = [d["expense_pct"]  for d in raw_bu_data]
+        forecast_accs  = [d["forecast_acc"] for d in raw_bu_data]
+
+        def normalize(val, lo, hi, floor=10, ceil=95):
+            """Scale val from [lo,hi] into [floor,ceil]. Avoids clipping everything to max."""
+            if hi == lo:
+                return (floor + ceil) / 2
+            return floor + (val - lo) / (hi - lo) * (ceil - floor)
+
+        rev_min, rev_max       = min(revenues), max(revenues)
+        profit_min, profit_max = min(profit_pcts), max(profit_pcts)
+        ratio_min, ratio_max   = min(current_ratios), max(current_ratios)
+        exp_min, exp_max       = min(expense_pcts), max(expense_pcts)
+        acc_min, acc_max       = min(forecast_accs), max(forecast_accs)
+
+        # 3. Build benchmarks and radar_series (second pass — use relative scores)
+        for d in raw_bu_data:
+            # Revenue: relative rank within the group (highest = 95, lowest = 10)
+            rev_score      = round(normalize(d["revenue"], rev_min, rev_max), 1)
+            # Profitability: relative rank (highest margin = 95)
+            profit_score   = round(normalize(d["profit_pct"], profit_min, profit_max), 1)
+            # Liquidity: relative rank by current ratio
+            liquidity_score = round(normalize(d["current_ratio"], ratio_min, ratio_max, floor=30, ceil=90), 1)
+            # Efficiency: inverse of expense ratio — lower expense % = more efficient
+            eff_raw        = 100 - d["expense_pct"]  # invert: lower expense = higher score
+            eff_min        = 100 - exp_max
+            eff_max        = 100 - exp_min
+            efficiency_score = round(normalize(eff_raw, eff_min, eff_max), 1)
+            # Forecasting: relative rank by accuracy
+            forecast_score = round(normalize(d["forecast_acc"], acc_min, acc_max, floor=70, ceil=99), 1)
+
+            benchmarks.append({
+                "name":     d["bu_name"],
+                "revenue":  d["revenue"],
+                "profit":   d["profit"],
+                "score":    d["rev_vs_target"],
+                "trend":    f"{d['rev_growth']:+.1f}%",
+                "accuracy": d["accuracy_str"],
+            })
+
             radar_series.append({
-                "bu": bu,
+                "bu": d["bu_name"],
                 "metrics": [
-                    {"subject": "Revenue", "value": rev_score},
+                    {"subject": "Revenue",       "value": rev_score},
                     {"subject": "Profitability", "value": profit_score},
-                    {"subject": "Liquidity", "value": liquidity_score},
-                    {"subject": "Efficiency", "value": efficiency_score},
-                    {"subject": "Forecasting", "value": forecast_score},
+                    {"subject": "Liquidity",     "value": liquidity_score},
+                    {"subject": "Efficiency",    "value": efficiency_score},
+                    {"subject": "Forecasting",   "value": forecast_score},
                 ]
             })
 
         # 2. Inter-BU Transactions (Semantic Inference)
-        # Optimized: Use a single query to find inter-unit links instead of nested loops
+        # We search for BU names in GL descriptions of other BUs to infer cross-unit activity
         inter_bu_links = []
         with db._conn() as conn:
             from psycopg2.extras import RealDictCursor
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                for bu in bus:
+                for bu_id, bu_name in bu_records:
                     # Search GL for other BU names in descriptions
-                    for target_bu in bus:
-                        if bu == target_bu: continue
+                    for target_id, target_name in bu_records:
+                        if bu_id == target_id: continue
                         
-                        pattern = f"%{target_bu.lower()}%"
-                        alt_pattern = f"%{target_bu.replace('_', ' ').lower()}%"
+                        pattern = f"%{target_name.lower().replace('_', ' ')}%"
+                        alt_pattern = f"%{target_id.lower()}%"
                         
                         cur.execute("""
                             SELECT amount, date 
@@ -92,13 +142,13 @@ async def get_advanced_benchmarking():
                             WHERE bu_id = %s 
                             AND (LOWER(description) LIKE %s OR LOWER(description) LIKE %s)
                             LIMIT 50
-                        """, (bu, pattern, alt_pattern))
+                        """, (bu_id, pattern, alt_pattern))
                         
                         rows = cur.fetchall()
                         for row in rows:
                             inter_bu_links.append({
-                                "source": bu,
-                                "target": target_bu,
+                                "source": bu_name,
+                                "target": target_name,
                                 "amount": _safe_float(row.get("amount")),
                                 "date": str(row.get("date")),
                                 "type": "Internal Transfer"

@@ -4,6 +4,7 @@ from psycopg2.extras import RealDictCursor
 import json
 import logging
 from typing import List, Dict, Any
+import contextlib
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -74,15 +75,20 @@ class DatabaseManager:
         self._init_db()
         self._initialized = True
 
+    @contextlib.contextmanager
     def _conn(self):
         """Creates a fresh connection to the PostgreSQL instance."""
-        return psycopg2.connect(
+        conn = psycopg2.connect(
             host=self.host,
             database=self.db_name,
             user=self.user,
             password=self.password,
             port=self.port
         )
+        try:
+            yield conn
+        finally:
+            conn.close()
 
     def execute_query(self, sql: str, params: tuple = None):
         """Execute a raw SQL query with automatic connection management."""
@@ -445,7 +451,10 @@ class DatabaseManager:
         with self._conn() as conn:
             from psycopg2.extras import RealDictCursor
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute("SELECT * FROM gl_entries WHERE bu_id = %s ORDER BY date ASC", (bu_name,))
+                if str(bu_name).lower() in ("all", "all bu", "zamil_group"):
+                    cur.execute("SELECT * FROM gl_entries ORDER BY date ASC")
+                else:
+                    cur.execute("SELECT * FROM gl_entries WHERE bu_id = %s ORDER BY date ASC", (bu_name,))
                 return [dict(r) for r in cur.fetchall()]
 
     def fetch_targets(self, bu_name: str) -> List[Dict]:
@@ -474,7 +483,10 @@ class DatabaseManager:
         with self._conn() as conn:
             from psycopg2.extras import RealDictCursor
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute("SELECT * FROM ar_transactions WHERE bu_id = %s ORDER BY date ASC", (bu_name,))
+                if str(bu_name).lower() in ("all", "all bu", "zamil_group"):
+                    cur.execute("SELECT * FROM ar_transactions ORDER BY date ASC")
+                else:
+                    cur.execute("SELECT * FROM ar_transactions WHERE bu_id = %s ORDER BY date ASC", (bu_name,))
                 return [dict(r) for r in cur.fetchall()]
 
     def upsert_ap(self, transactions: List[Dict]):
@@ -496,7 +508,10 @@ class DatabaseManager:
         with self._conn() as conn:
             from psycopg2.extras import RealDictCursor
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute("SELECT * FROM ap_transactions WHERE bu_id = %s ORDER BY date ASC", (bu_name,))
+                if str(bu_name).lower() in ("all", "all bu", "zamil_group"):
+                    cur.execute("SELECT * FROM ap_transactions ORDER BY date ASC")
+                else:
+                    cur.execute("SELECT * FROM ap_transactions WHERE bu_id = %s ORDER BY date ASC", (bu_name,))
                 return [dict(r) for r in cur.fetchall()]
 
     def upsert_cash(self, transactions: List[Dict]):
@@ -518,7 +533,10 @@ class DatabaseManager:
         with self._conn() as conn:
             from psycopg2.extras import RealDictCursor
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute("SELECT * FROM cash_transactions WHERE bu_id = %s ORDER BY date ASC", (bu_name,))
+                if str(bu_name).lower() in ("all", "all bu", "zamil_group"):
+                    cur.execute("SELECT * FROM cash_transactions ORDER BY date ASC")
+                else:
+                    cur.execute("SELECT * FROM cash_transactions WHERE bu_id = %s ORDER BY date ASC", (bu_name,))
                 return [dict(r) for r in cur.fetchall()]
 
     # ─── Ingestion Logging ───────────────────────────────────────────────────
@@ -636,15 +654,19 @@ class DatabaseManager:
         """Returns the list of human-readable BU names for UI registry."""
         with self._conn() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT bu_name FROM dim_business_units WHERE is_active = TRUE ORDER BY bu_id")
-                return [r[0] for r in cur.fetchall()]
+                cur.execute("SELECT bu_name FROM dim_business_units ORDER BY bu_id")
+                res = [r[0] for r in cur.fetchall()]
+            conn.close()
+            return res
 
     def get_all_bu_ids(self) -> List[str]:
         """Returns the machine-readable BU IDs."""
         with self._conn() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT bu_id FROM dim_business_units WHERE is_active = TRUE ORDER BY bu_id")
-                return [r[0] for r in cur.fetchall()]
+                cur.execute("SELECT bu_id FROM dim_business_units ORDER BY bu_id")
+                res = [r[0] for r in cur.fetchall()]
+            conn.close()
+            return res
 
 
 
