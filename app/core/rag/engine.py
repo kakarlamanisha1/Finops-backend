@@ -315,10 +315,17 @@ Question: {question}
                 })
             )
             raw_gen = json.loads(response.get('body').read())['generation'].strip()
-            # Basic JSON extraction if LLM adds fluff
-            match = re.search(r'\{.*\}', raw_gen, re.DOTALL)
+            
+            # Use regex to find the JSON block and parse it with strict=False
+            # to handle unescaped control characters from the LLM.
+            match = re.search(r'(\{.*\})', raw_gen, re.DOTALL)
             if match:
-                return json.loads(match.group(0))
+                try:
+                    return json.loads(match.group(1), strict=False)
+                except Exception as json_err:
+                    logger.error(f" [RAG] JSON nested parse failed: {json_err}")
+            
+            # Fallback if no clean JSON found
             return {"narrative": raw_gen, "predictions": []}
         except Exception as e:
             logger.error(f" [RAG] AI Predictions failed: {e}")

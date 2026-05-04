@@ -155,7 +155,8 @@ async def simulate_scenario(
     Handles 'All BU' by using a consolidated group-wide baseline.
     """
     if bu_name.lower() != "all bu":
-        bu_name = bu_name.replace(" ", "_")
+        # Resolve human name to stable ID (e.g. Zamil Construction -> BU001)
+        bu_name = db.resolve_bu_id(bu_name.replace(" ", "_"))
     try:
         if bu_name == "All BU":
             # Use MasterAggregator to get the group-wide latest baseline
@@ -219,7 +220,8 @@ async def get_anomalies(bu_name: str):
     Anomaly Detection: Aggregates flags across all BUs if 'All BU' is selected.
     """
     if bu_name.lower() != "all bu":
-        bu_name = bu_name.replace(" ", "_")
+        # Resolve human name to stable ID (e.g. Zamil Construction -> BU001)
+        bu_name = db.resolve_bu_id(bu_name.replace(" ", "_"))
     try:
         if bu_name == "All BU":
             # Fetch all units and aggregate their real anomalies
@@ -285,7 +287,8 @@ async def get_ai_predictions(bu_name: str, context: Dict = None):
     into a forward-looking prediction report using Llama 3.
     """
     if bu_name.lower() != "all bu":
-        bu_name = bu_name.replace(" ", "_")
+        # Resolve human name to stable ID (e.g. Zamil Construction -> BU001)
+        bu_name = db.resolve_bu_id(bu_name.replace(" ", "_"))
     try:
         # ─── NEW: Hybrid Intelligence Injection ───────────────────
         # We enrich the RAG context with pre-calculated modular signals
