@@ -15,8 +15,8 @@ def wipe_database():
         conn.autocommit = True
         cur = conn.cursor()
         
-        # 1. Get all public tables
-        cur.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'")
+        # 1. Get all public BASE TABLES (excludes views)
+        cur.execute("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'")
         tables = [r[0] for r in cur.fetchall()]
         
         print(f"Truncating {len(tables)} tables...")
