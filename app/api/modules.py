@@ -31,9 +31,16 @@ def _safe_float(v, default=0.0):
 
 
 def _normalize_bu(bu_name: str) -> str:
+    """Resolves human-readable BU Name to stable machine-readable BU_ID."""
     if bu_name.lower() == "all bu":
         return "All BU"
-    return bu_name.replace(" ", "_")
+    
+    # Standardize name (Replace space with underscore if needed)
+    clean_name = bu_name.replace(" ", "_")
+    
+    # Resolve to ID (e.g., Zamil_Construction -> BU001)
+    target_id = db.resolve_bu_id(clean_name)
+    return target_id
 
 
 def _fmt(v: float) -> str:

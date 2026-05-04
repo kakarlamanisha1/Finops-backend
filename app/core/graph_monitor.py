@@ -151,8 +151,10 @@ class GraphEmailMonitor:
                     url = delta_link
                     logger.info(" [Graph] Syncing incrementally (Delta)...")
             else:
-                url = f"{GRAPH_BASE_URL}/users/{self.user_email}/mailFolders/inbox/messages/delta"
-                logger.info(" [Graph] Starting initial mailbox sync...")
+                # 🚀 OPTIMIZATION: Start from today to avoid loading years of historical data
+                today_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT00:00:00Z")
+                url = f"{GRAPH_BASE_URL}/users/{self.user_email}/mailFolders/inbox/messages/delta?$filter=receivedDateTime ge {today_iso}"
+                logger.info(f" [Graph] Starting fresh sync from {today_iso} onwards...")
 
             messages = []
             while url:
@@ -322,6 +324,11 @@ class GraphEmailMonitor:
         # Create a unique ID for this extraction (file-based)
         extraction_id = f"graph_{message_id or 'manual'}_{file_name}"
         
+        # 🛡️ DE-DUPLICATION GUARD: Skip if already processed
+        if self.db.is_extraction_processed(extraction_id):
+            logger.info(f"     [Skip] Attachment {file_name} already processed.")
+            return
+
         try:
             logger.info(f"     [+] Extracting: {file_name}")
 

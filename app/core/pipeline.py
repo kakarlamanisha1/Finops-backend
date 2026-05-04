@@ -31,7 +31,8 @@ class FinancialPipeline:
             'Fixed_Cost': ['fixed cost', 'rent', 'salary', 'insurance'],
             'Variable_Cost': ['variable cost', 'commission', 'utilities'],
             
-            'Net_Revenue': ['revenue', 'total sales', 'invoice amount', 'gross income', 'total payable', 'net sales', 'amount', 'total', 'amount due', 'balance', 'receipts', 'daily receipts'],
+            'Net_Revenue': ['revenue', 'total sales', 'invoice amount', 'invoice total', 'total amount', 'gross income', 'total payable', 'net sales', 'amount', 'total', 'amount due', 'balance', 'receipts', 'daily receipts'],
+            'Amount': ['amount', 'invoice total', 'total amount', 'total', 'value', 'price'],
             'COGS': ['cogs', 'cost of goods', 'materials', 'direct cost'],
             'OpEx': ['opex', 'operating expense', 'expenses', 'amount payable', 'billed', 'costs', 'administrative'],
             
@@ -84,6 +85,8 @@ class FinancialPipeline:
         # 1. Date Detection & NaN Hardening
         date_cols = ["date", "invoice date", "transaction date", "period", "billing date"]
         found_date = False
+        cols_lower = [str(c).lower() for c in df.columns]
+        
         for c in df.columns:
             if str(c).lower() in date_cols:
                 df["Date"] = pd.to_datetime(df[c], errors='coerce').dt.strftime('%Y-%m-%d')
@@ -91,32 +94,44 @@ class FinancialPipeline:
                 df["Date"] = df["Date"].fillna(datetime.now().strftime('%Y-%m-%d'))
                 found_date = True
                 break
-        if not found_date:
+        if "Date" not in df.columns:
             df["Date"] = datetime.now().strftime('%Y-%m-%d')
 
-        # 2. BU Detection (Zamil Fallback + Filename Hinting)
-        bu_cols = ["bu_name", "bu", "business unit", "company code", "company", "entity"]
-        found_bu = False
-        for c in df.columns:
-            if str(c).lower() in bu_cols:
-                df["BU_Name"] = df[c].astype(str).str.strip()
-                # Remove common empty placeholders
-                df["BU_Name"] = df["BU_Name"].replace(["nan", "None", "", "N/A"], None)
-                found_bu = True
-                break
-        
-        # Filename Hinting: If BU is still missing, look at the file path
-        if (not found_bu or df["BU_Name"].isnull().all()) and file_path:
-            fname = os.path.basename(file_path).lower()
-            if "steel" in fname: df["BU_Name"] = "Zamil Steel"
-            elif "concrete" in fname: df["BU_Name"] = "Zamil Concrete"
-            elif "glass" in fname: df["BU_Name"] = "Zamil Glass"
-            else: df["BU_Name"] = "Zamil_Management"
-        elif not found_bu:
-            df["BU_Name"] = "Zamil_Management"
+        # 2. BU Resolution (Enterprise Identity Logic)
+        # ✅ FIX 2 — DO NOT remap BU if BU_ID already exists
+        if "BU_ID" not in df.columns:
+            bu_cols = ["bu_name", "bu", "business unit", "company code", "company", "entity"]
+            found_bu_name = "Zamil_Management"
+            for c in df.columns:
+                if str(c).lower() in bu_cols:
+                    val = df[c].iloc[0] if not df.empty else None
+                    if val and str(val).lower() not in ["nan", "none", "", "n/a"]:
+                        found_bu_name = str(val).strip()
+                        break
             
-        df["BU_Name"] = df["BU_Name"].fillna("Zamil_Management")
+            # Filename Hinting Fallback
+            if found_bu_name == "Zamil_Management" and file_path:
+                fname = os.path.basename(file_path).lower()
+                if "steel" in fname: found_bu_name = "Zamil Steel"
+                elif "concrete" in fname: found_bu_name = "Zamil Concrete"
+                elif "glass" in fname: found_bu_name = "Zamil Glass"
 
+            # Resolve to stable BU_ID
+            # Apply to entire column if it's multiple BUs per file
+            df["BU_Name"] = found_bu_name # Fallback
+            if any(c.lower() == "bu_name" for c in df.columns):
+                df["BU_ID"] = df.apply(lambda row: db.resolve_bu_id(str(row.get("BU_Name", found_bu_name))), axis=1)
+            else:
+                df["BU_ID"] = db.resolve_bu_id(found_bu_name)
+                df["BU_Name"] = found_bu_name
+
+        # ✅ FIX 3 & 4 — Debug print and Safety Check
+        unique_bus = df["BU_ID"].unique()
+        logger.info(f" [Pipeline] Detected BUs: {unique_bus}")
+        if len(unique_bus) == 1:
+            logger.warning(f" [Pipeline] WARNING: Only one BU detected ({unique_bus[0]}) — possible mapping issue if multi-BU file.")
+
+        assert df["BU_ID"].notnull().all(), "BU_ID missing!"
         return df
 
     # --- Modular Transformers ---
@@ -124,9 +139,8 @@ class FinancialPipeline:
     def transform_target(self, df: pd.DataFrame, source_file: str) -> list:
         records = []
         for _, r in df.iterrows():
-            # Monthly targets, assuming Date is the start of the month
             records.append({
-                "bu_id": r.get("BU_Name", "Zamil_Management"),
+                "bu_id": r.get("BU_ID"),
                 "date": r.get("Date"),
                 "target_revenue": self._safe_num(r.get("Target_Revenue")),
                 "target_ebitda": self._safe_num(r.get("Target_EBITDA")),
@@ -138,13 +152,13 @@ class FinancialPipeline:
         records = []
         for _, r in df.iterrows():
             records.append({
-                "bu_id": r.get("BU_Name", "Zamil_Management"),
+                "bu_id": r.get("BU_ID"),
                 "invoice_number": str(r.get("Invoice No") or r.get("Invoice Number") or r.get("invoice_number", "N/A")),
                 "customer_name": str(r.get("Customer Name") or r.get("Customer", "Unknown")),
                 "date": r.get("Date"),
-                "amount": self._safe_num(r.get("Amount") or r.get("Amount Due") or r.get("Balance")),
+                "amount": self._safe_num(r.get("Invoice_Amount") or r.get("Amount") or r.get("Amount Due") or r.get("Balance")),
                 "status": str(r.get("Status", "PENDING")).upper(),
-                "extra_data": json.dumps(self._clean_for_json({k: v for k, v in r.items() if k not in ["BU_Name", "Date", "Amount", "Status"]}))
+                "extra_data": json.dumps(self._clean_for_json({k: v for k, v in r.items() if k not in ["BU_ID", "BU_Name", "Date", "Amount", "Status"]}))
             })
         return records
 
@@ -152,12 +166,12 @@ class FinancialPipeline:
         records = []
         for _, r in df.iterrows():
             records.append({
-                "bu_id": r.get("BU_Name", "Zamil_Management"),
+                "bu_id": r.get("BU_ID"),
                 "date": r.get("Date"),
                 "amount": self._safe_num(r.get("Receipts (USD)") or r.get("Amount") or r.get("Total")),
                 "transaction_type": str(r.get("Transaction_Type", "INFLOW" if self._safe_num(r.get("Receipts (USD)")) > 0 else "OUTFLOW")).upper(),
                 "description": str(r.get("Bank Name") or r.get("Description", "Bank Transaction")),
-                "extra_data": json.dumps(self._clean_for_json({k: v for k, v in r.items() if k not in ["BU_Name", "Date", "Amount"]}))
+                "extra_data": json.dumps(self._clean_for_json({k: v for k, v in r.items() if k not in ["BU_ID", "BU_Name", "Date", "Amount"]}))
             })
         return records
 
@@ -165,28 +179,43 @@ class FinancialPipeline:
         records = []
         for _, r in df.iterrows():
             records.append({
-                "bu_id": r.get("BU_Name", "Zamil_Management"),
+                "bu_id": r.get("BU_ID"),
                 "bill_number": str(r.get("Bill No") or r.get("Bill Number") or "N/A"),
                 "vendor_name": str(r.get("Vendor Name") or r.get("Vendor", "Unknown")),
                 "date": r.get("Date"),
                 "amount": self._safe_num(r.get("Amount")),
                 "status": str(r.get("Status", "PENDING")).upper(),
-                "extra_data": json.dumps(self._clean_for_json({k: v for k, v in r.items() if k not in ["BU_Name", "Date", "Amount"]}))
+                "extra_data": json.dumps(self._clean_for_json({k: v for k, v in r.items() if k not in ["BU_ID", "BU_Name", "Date", "Amount"]}))
             })
         return records
 
     def transform_gl(self, df: pd.DataFrame, source_file: str) -> list:
         records = []
         for _, r in df.iterrows():
+            # Use mapped columns if available, fallback to raw or defaults
+            account_code = str(r.get("Account_Code") or r.get("Account Code") or "REV_100")
+            account_name = str(r.get("Account_Name") or r.get("Account Name") or "General Entry")
+            
+            # Logic: If account name contains 'Revenue' or code starts with 'REV', it's likely CREDIT
+            # If it contains 'Expense', 'Cost', 'Salary', 'Rent', it's likely DEBIT
+            entry_type = str(r.get("Entry_Type") or r.get("entry_type") or "").upper()
+            amount = self._safe_num(r.get("Net_Revenue") or r.get("Amount") or r.get("total_amount"))
+            
+            if not entry_type:
+                if "REV" in account_code or "Revenue" in account_name:
+                    entry_type = "CREDIT"
+                else:
+                    entry_type = "DEBIT" # Conservative fallback for GL
+            
             records.append({
-                "bu_id": r.get("BU_Name", "Zamil_Management"),
+                "bu_id": r.get("BU_ID"),
                 "date": r.get("Date"),
-                "account_code": str(r.get("Account Code") or "REV_100"),
-                "account_name": str(r.get("Account Name") or "Revenue"),
-                "amount": self._safe_num(r.get("Net_Revenue") or r.get("Amount")),
-                "entry_type": str(r.get("Entry_Type", "CREDIT" if self._safe_num(r.get("Net_Revenue")) > 0 else "DEBIT")).upper(),
-                "description": "GL Entry from " + source_file,
-                "extra_data": json.dumps(self._clean_for_json({k: v for k, v in r.items() if k not in ["BU_Name", "Date", "Amount"]}))
+                "account_code": account_code,
+                "account_name": account_name,
+                "amount": amount,
+                "entry_type": entry_type,
+                "description": f"GL Entry from {source_file}",
+                "extra_data": json.dumps(self._clean_for_json({k: v for k, v in r.items() if k not in ["BU_ID", "BU_Name", "Date", "Amount", "Entry_Type", "Account_Code", "Account_Name"]}))
             })
         return records
 
@@ -209,7 +238,12 @@ class FinancialPipeline:
             df = apply_mapping(df, self.mapping_store)
             
             # 2. DETECTION & CONFIDENCE
-            module, confidence = detect_module(sheet, df)
+            # For AI Extracted sheets, we force confidence as it's already structured by LLM
+            if sheet == "AI_Extracted":
+                module, confidence = "GL", 1.0
+            else:
+                module, confidence = detect_module(sheet, df)
+            
             decision = confidence_check(module, confidence)
             
             logger.info(f" [Router] {sheet} -> {module} (Confidence: {confidence}) -> Decision: {decision}")
@@ -218,15 +252,18 @@ class FinancialPipeline:
                 logger.warning(f" [Router] Sheet '{sheet}' rejected due to low confidence ({confidence})")
                 continue
 
-            # 3. SCHEMA VALIDATION
+            # 3. METADATA & DEDUPLICATION (Enrich before validation)
+            # CRITICAL: Drop columns that are entirely NaN to prevent 'pollution' from other sheets
+            df = df.dropna(axis=1, how='all')
+            
+            df = self._ensure_metadata(df, file_path)
+            df = deduplicate(df, module)
+
+            # 4. SCHEMA VALIDATION (Strict)
             missing = validate_schema(df, module)
             if missing:
                 logger.warning(f" [Router] Sheet '{sheet}' identified as {module} but missing critical columns: {missing}")
-                # We still attempt to process, but log the warning
-            
-            # 4. METADATA & DEDUPLICATION
-            df = self._ensure_metadata(df, file_path)
-            df = deduplicate(df, module)
+                # We still proceed but logs will show the issue
             
             # 5. ROUTE TO DB
             results["modules"].add(module)
@@ -245,16 +282,19 @@ class FinancialPipeline:
             elif module == "CASH":
                 records = self.transform_cash(df, file_path)
                 db.upsert_cash(records)
-            else:
+            elif module == "GL":
                 records = self.transform_gl(df, file_path)
                 db.upsert_gl(records)
+            else:
+                logger.error(f" [V6 Pipeline] UNIDENTIFIED MODULE destination for '{sheet}'. Data was NOT ingested.")
 
         # 6. Global Analysis Trigger
         has_data = any(m != "TARGET" for m in results["modules"])
         if has_data:
-            for bu in results["bus"]:
-                try: self.analyse_business(bu)
-                except Exception as e: logger.error(f" [V6 Engine] Analysis failed for '{bu}': {e}")
+            # Trigger analysis for the specific BU_IDs processed
+            for bu_id in df["BU_ID"].unique():
+                try: self.analyse_business(bu_id)
+                except Exception as e: logger.error(f" [V6 Engine] Analysis failed for '{bu_id}': {e}")
 
         return {"total": results["total"], "bus": list(results["bus"]), "modules": list(results["modules"])}
 
@@ -299,14 +339,14 @@ class FinancialPipeline:
                 logger.warning(f" [Email Router] Sheet '{sheet}' rejected due to low confidence ({confidence})")
                 continue
 
-            # 3. SCHEMA VALIDATION
+            # 3. METADATA & DEDUPLICATION (Enrich before validation)
+            df = self._ensure_metadata(df, source)
+            df = deduplicate(df, module)
+
+            # 4. SCHEMA VALIDATION
             missing = validate_schema(df, module)
             if missing:
                 logger.warning(f" [Email Router] Sheet '{sheet}' missing critical columns: {missing}")
-
-            # 4. METADATA & DEDUPLICATION
-            df = self._ensure_metadata(df, source)
-            df = deduplicate(df, module)
             
             # 5. ROUTE TO DB
             results["modules"].add(module)
@@ -325,9 +365,11 @@ class FinancialPipeline:
             elif module == "CASH":
                 records = self.transform_cash(df, source)
                 db.upsert_cash(records)
-            else:
+            elif module == "GL":
                 records = self.transform_gl(df, source)
                 db.upsert_gl(records)
+            else:
+                logger.error(f" [V6 Pipeline] UNIDENTIFIED MODULE destination for '{sheet}'. Data was NOT ingested.")
 
         # 6. Final Analysis Trigger
         has_data = any(m != "TARGET" for m in results["modules"])

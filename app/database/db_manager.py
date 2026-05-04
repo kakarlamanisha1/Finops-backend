@@ -63,10 +63,10 @@ class DatabaseManager:
             return
         
         self.host = os.getenv("POSTGRES_HOST")
-        self.db_name = os.getenv("POSTGRES_DB", "finops")
-        self.user = os.getenv("POSTGRES_USER", "admin")
-        self.password = os.getenv("POSTGRES_PASSWORD", "password123")
-        self.port = os.getenv("POSTGRES_PORT", "5432")
+        self.db_name = os.getenv("POSTGRES_DB")
+        self.user = os.getenv("POSTGRES_USER")
+        self.password = os.getenv("POSTGRES_PASSWORD")
+        self.port = os.getenv("POSTGRES_PORT")
 
         if not self.host:
             logger.error(" [!] POSTGRES_HOST is missing in .env. Connectivity will fail.")
@@ -227,7 +227,8 @@ class DatabaseManager:
                         amount NUMERIC(18, 2),
                         status VARCHAR(20), -- PAID / OVERDUE / PENDING
                         extra_data JSONB,
-                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        CONSTRAINT ar_unique UNIQUE (bu_id, invoice_number, date, amount)
                     )
                 """)
 
@@ -242,7 +243,8 @@ class DatabaseManager:
                         amount NUMERIC(18, 2),
                         status VARCHAR(20),
                         extra_data JSONB,
-                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        CONSTRAINT ap_unique UNIQUE (bu_id, bill_number, date, amount)
                     )
                 """)
 
@@ -257,7 +259,8 @@ class DatabaseManager:
                         balance NUMERIC(18, 2),
                         description TEXT,
                         extra_data JSONB,
-                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        CONSTRAINT cash_unique UNIQUE (bu_id, date, amount, description)
                     )
                 """)
 
@@ -398,6 +401,17 @@ class DatabaseManager:
             logger.warning(f" [DB] Insights table fetch failed for {bu_name}: {e}")
             return []
 
+    def fetch_all_insights(self, limit: int = 20) -> List[Dict]:
+        try:
+            with self._conn() as conn:
+                from psycopg2.extras import RealDictCursor
+                with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                    cur.execute("SELECT * FROM group_insights ORDER BY \"Date\" DESC LIMIT %s", (limit,))
+                    return [dict(r) for r in cur.fetchall()]
+        except Exception as e:
+            logger.warning(f" [DB] Global insights fetch failed: {e}")
+            return []
+
     def fetch_forecasts(self, bu_name: str) -> List[Dict]:
         try:
             with self._conn() as conn:
@@ -421,7 +435,10 @@ class DatabaseManager:
                     col_str = ", ".join([f'"{c}"' for c in cols])
                     placeholders = ", ".join(["%s"] * len(cols))
                     vals = [json.dumps(row[c]) if isinstance(row[c], (dict, list)) else row[c] for c in cols]
-                    cur.execute(f"INSERT INTO gl_entries ({col_str}) VALUES ({placeholders})", vals)
+                    cur.execute(f"""
+                        INSERT INTO gl_entries ({col_str}) VALUES ({placeholders})
+                        ON CONFLICT DO NOTHING
+                    """, vals)
                 conn.commit()
 
     def fetch_gl(self, bu_name: str) -> List[Dict]:
@@ -447,7 +464,10 @@ class DatabaseManager:
                     col_str = ", ".join([f'"{c}"' for c in cols])
                     placeholders = ", ".join(["%s"] * len(cols))
                     vals = [json.dumps(row[c]) if isinstance(row[c], (dict, list)) else row[c] for c in cols]
-                    cur.execute(f"INSERT INTO ar_transactions ({col_str}) VALUES ({placeholders})", vals)
+                    cur.execute(f"""
+                        INSERT INTO ar_transactions ({col_str}) VALUES ({placeholders})
+                        ON CONFLICT DO NOTHING
+                    """, vals)
                 conn.commit()
 
     def fetch_ar(self, bu_name: str) -> List[Dict]:
@@ -466,7 +486,10 @@ class DatabaseManager:
                     col_str = ", ".join([f'"{c}"' for c in cols])
                     placeholders = ", ".join(["%s"] * len(cols))
                     vals = [json.dumps(row[c]) if isinstance(row[c], (dict, list)) else row[c] for c in cols]
-                    cur.execute(f"INSERT INTO ap_transactions ({col_str}) VALUES ({placeholders})", vals)
+                    cur.execute(f"""
+                        INSERT INTO ap_transactions ({col_str}) VALUES ({placeholders})
+                        ON CONFLICT DO NOTHING
+                    """, vals)
                 conn.commit()
 
     def fetch_ap(self, bu_name: str) -> List[Dict]:
@@ -485,7 +508,10 @@ class DatabaseManager:
                     col_str = ", ".join([f'"{c}"' for c in cols])
                     placeholders = ", ".join(["%s"] * len(cols))
                     vals = [json.dumps(row[c]) if isinstance(row[c], (dict, list)) else row[c] for c in cols]
-                    cur.execute(f"INSERT INTO cash_transactions ({col_str}) VALUES ({placeholders})", vals)
+                    cur.execute(f"""
+                        INSERT INTO cash_transactions ({col_str}) VALUES ({placeholders})
+                        ON CONFLICT DO NOTHING
+                    """, vals)
                 conn.commit()
 
     def fetch_cash(self, bu_name: str) -> List[Dict]:
@@ -555,10 +581,69 @@ class DatabaseManager:
         finally:
             conn.close()
 
+    def resolve_bu_id(self, bu_name: str) -> str:
+        """Finds an existing BU_ID or auto-creates one (e.g. BU006)."""
+        if not bu_name or str(bu_name).lower() in ["null", "none", "nan", "", "n/a"]:
+            return "ZAMIL_GROUP"
+        
+        clean_name = bu_name.strip()
+        try:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    # 1. Look for existing
+                    cur.execute("SELECT bu_id FROM dim_business_units WHERE bu_name = %s", (clean_name,))
+                    row = cur.fetchone()
+                    if row: return row[0]
+                    
+                    # 2. Generate New ID
+                    cur.execute("SELECT bu_id FROM dim_business_units WHERE bu_id LIKE 'BU%' ORDER BY bu_id DESC LIMIT 1")
+                    last_id = cur.fetchone()
+                    if last_id:
+                        num = int(last_id[0].replace("BU", "")) + 1
+                        new_id = f"BU{num:03d}"
+                    else:
+                        new_id = "BU001"
+                    
+                    # 3. Auto-Insert (Defaulting to Group Level 1)
+                    cur.execute("""
+                        INSERT INTO dim_business_units (bu_id, bu_name, parent_bu_id, level)
+                        VALUES (%s, %s, 'ZAMIL_GROUP', 1)
+                    """, (new_id, clean_name))
+                    conn.commit()
+                    return new_id
+        except Exception as e:
+            logger.error(f" [DB] BU Resolution failed for {bu_name}: {e}")
+            return "ZAMIL_GROUP"
+
+    def fetch_recursive_children(self, parent_id: str) -> List[str]:
+        """Returns the list of all descendant BU_IDs using recursive CTE."""
+        try:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("""
+                        WITH RECURSIVE bu_tree AS (
+                            SELECT bu_id FROM dim_business_units WHERE bu_id = %s
+                            UNION ALL
+                            SELECT d.bu_id FROM dim_business_units d
+                            JOIN bu_tree bt ON d.parent_bu_id = bt.bu_id
+                        )
+                        SELECT bu_id FROM bu_tree
+                    """, (parent_id,))
+                    return [r[0] for r in cur.fetchall()]
+        except: return [parent_id]
+
     def list_bus(self) -> List[str]:
+        """Returns the list of human-readable BU names for UI registry."""
         with self._conn() as conn:
             with conn.cursor() as cur:
-                cur.execute("SELECT bu_name FROM _bu_registry ORDER BY bu_name")
+                cur.execute("SELECT bu_name FROM dim_business_units WHERE is_active = TRUE ORDER BY bu_id")
+                return [r[0] for r in cur.fetchall()]
+
+    def get_all_bu_ids(self) -> List[str]:
+        """Returns the machine-readable BU IDs."""
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT bu_id FROM dim_business_units WHERE is_active = TRUE ORDER BY bu_id")
                 return [r[0] for r in cur.fetchall()]
 
 
@@ -580,6 +665,20 @@ class DatabaseManager:
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM chat_history WHERE session_id = %s", (session_id,))
                 conn.commit()
+
+    def is_extraction_processed(self, extraction_id: str) -> bool:
+        """Checks if a document has already been successfully processed."""
+        try:
+            with self._conn() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT status FROM Email_data_Extracter WHERE id = %s",
+                        (extraction_id,)
+                    )
+                    row = cur.fetchone()
+                    return row is not None and row[0] == 'COMPLETED'
+        except:
+            return False
 
     def fetch_ingestion_logs(self, limit: int = 100) -> List[Dict[str, Any]]:
         """Retrieves history of processed financial documents."""

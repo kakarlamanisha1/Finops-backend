@@ -9,8 +9,7 @@ class MasterAggregator:
 
     def get_global_dashboard(self):
         """Fetches and merges all BU insights and forecasts into a single 'All BU' dataset."""
-        bus = _db.list_bus()
-        bus = [b for b in bus if b.lower() not in ('finsight_general', 'global_ingestion')]
+        bus = _db.get_all_bu_ids()
         
         all_insights = []
         all_forecasts = []

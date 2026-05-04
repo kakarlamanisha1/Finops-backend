@@ -61,7 +61,8 @@ async def get_formatted_dashboard(bu_name: str, mode: str = "Forecast", time_fil
     """
     # Normalize BU name (Replace space with underscore for DB matching, unless it's "All BU")
     if bu_name.lower() != "all bu":
-        bu_name = bu_name.replace(" ", "_")
+        # Resolve human name to stable ID (e.g. Zamil Construction -> BU001)
+        bu_name = db.resolve_bu_id(bu_name.replace(" ", "_"))
 
     try:
         if bu_name == "All BU":

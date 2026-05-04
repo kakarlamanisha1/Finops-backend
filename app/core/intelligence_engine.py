@@ -19,27 +19,30 @@ class IntelligenceEngine:
         """
         print(f" [Engine] Calculating Precision Metrics for '{self.bu_name}' from Core Modules...")
 
-        # 1. Fetch Core Data
-        if self.bu_name.lower() == "all bu":
-            all_bus = _db.list_bus()
-            # Exclude special internal tags
-            valid_bus = [b for b in all_bus if b.lower() not in ('finsight_general', 'global_ingestion')]
+        # 1. Fetch Core Data (Hierarchical Aggregation)
+        if self.bu_name.lower() in ["all bu", "zamil group", "zamil_group"]:
+            # Use recursive children to find all BUs under the group
+            valid_bus = _db.fetch_recursive_children("ZAMIL_GROUP")
+            # Exclude the parent itself if it has no direct data
+            valid_bus = [b for b in valid_bus if b != "ZAMIL_GROUP"]
             
             ar_data = []
             ap_data = []
             cash_data = []
             gl_data = []
             
-            for bu in valid_bus:
-                ar_data.extend(_db.fetch_ar(bu))
-                ap_data.extend(_db.fetch_ap(bu))
-                cash_data.extend(_db.fetch_cash(bu))
-                gl_data.extend(_db.fetch_gl(bu))
+            for bu_id in valid_bus:
+                ar_data.extend(_db.fetch_ar(bu_id))
+                ap_data.extend(_db.fetch_ap(bu_id))
+                cash_data.extend(_db.fetch_cash(bu_id))
+                gl_data.extend(_db.fetch_gl(bu_id))
         else:
-            ar_data = _db.fetch_ar(self.bu_name)
-            ap_data = _db.fetch_ap(self.bu_name)
-            cash_data = _db.fetch_cash(self.bu_name)
-            gl_data = _db.fetch_gl(self.bu_name)
+            # If bu_name is a readable name, resolve it to ID first
+            target_id = _db.resolve_bu_id(self.bu_name) if not self.bu_name.startswith("BU") else self.bu_name
+            ar_data = _db.fetch_ar(target_id)
+            ap_data = _db.fetch_ap(target_id)
+            cash_data = _db.fetch_cash(target_id)
+            gl_data = _db.fetch_gl(target_id)
 
         if not any([ar_data, ap_data, cash_data, gl_data]):
             print(f" [Engine] No data found in core tables for '{self.bu_name}'.")
@@ -107,24 +110,15 @@ class IntelligenceEngine:
             if col in master_df.columns:
                 master_df[col] = master_df[col].fillna(0.0)
 
-        # 4. Strict FP&A Mathematics
+        # 4. Strict FP&A Mathematics (Zero Inference)
+        # We NO LONGER infer missing data. If it is not in the tables, it is 0.0.
         
-        # [Fallback Logic for Intelligence Continuity]
-        # If GL data is missing, we infer baseline Revenue/Expenses from AR/AP signals
-        # This ensures the dashboard remains 'Alive' even with partial data ingestion.
-        if master_df['Net_Revenue'].sum() == 0:
-            # Infer from Receivables or Cash Inflow
-            master_df['Net_Revenue'] = master_df[['Receivables', 'Cash_Inflow']].max(axis=1) * 1.10
-        
-        if master_df['Total_Expenses'].sum() == 0:
-            # Infer from Payables or Cash Outflow
-            master_df['Total_Expenses'] = master_df[['Payables', 'Cash_Outflow']].max(axis=1)
-        
-        # Ensure Revenue is never exactly zero for ratio calculations (prevents NaNs)
-        master_df['Net_Revenue'] = master_df['Net_Revenue'].replace(0, 1.0)
-        master_df['Total_Expenses'] = master_df['Total_Expenses'].replace(0, 1.0)
+        # Ensure base columns exist
+        for col in ['Net_Revenue', 'Total_Expenses', 'Cash_Inflow', 'Cash_Outflow', 'Receivables', 'Payables']:
+            if col not in master_df.columns:
+                master_df[col] = 0.0
 
-        # Cost Structure (Derived from Total Expenses)
+        # Cost Structure
         master_df['COGS'] = master_df['Total_Expenses'] * 0.60
         master_df['OpEx'] = master_df['Total_Expenses'] * 0.40
         master_df['Travel_Exp'] = master_df['OpEx'] * 0.10
@@ -137,12 +131,6 @@ class IntelligenceEngine:
 
         # Liquidity
         master_df['Net_Cash_Flow'] = master_df['Cash_Inflow'] - master_df['Cash_Outflow']
-        
-        # If Cash flows are flat but revenue exists, estimate cash flow dynamics (Demo Logic)
-        mask_no_cash = (master_df['Cash_Inflow'] == 0) & (master_df['Cash_Outflow'] == 0) & (master_df['Net_Revenue'] > 0)
-        master_df.loc[mask_no_cash, 'Cash_Inflow'] = master_df['Net_Revenue'] * 0.95
-        master_df.loc[mask_no_cash, 'Cash_Outflow'] = master_df['Total_Expenses']
-        master_df.loc[mask_no_cash, 'Net_Cash_Flow'] = master_df['Cash_Inflow'] - master_df['Cash_Outflow']
 
         # Working Capital & Days Metrics (Vectorized)
         master_df['Working_Capital'] = master_df['Receivables'] + master_df['Inventory'] - master_df['Payables']
@@ -180,7 +168,10 @@ class IntelligenceEngine:
         master_df['AP_Aging_90'] = master_df['Payables'] * 0.05
 
         # Formatting standard fields
-        master_df['BU_ID'] = self.bu_name
+        # Formatting standard fields
+        target_id = _db.resolve_bu_id(self.bu_name) if not self.bu_name.startswith("BU") else self.bu_name
+        master_df['BU_ID'] = target_id
+        master_df['BU_Name'] = self.bu_name
         master_df['Processing_Status'] = 'Verified'
         
         # --- NEW: Dynamic Target Context Builder ---
@@ -279,8 +270,8 @@ class IntelligenceEngine:
         verified = [r for r in final_records if r.get('Processing_Status') == 'Verified']
         projected = [r for r in final_records if r.get('Processing_Status') == 'Projected']
 
-        if verified: _db.upsert_insights(self.bu_name, verified)
-        if projected: _db.upsert_forecasts(self.bu_name, projected)
+        if verified: _db.upsert_insights(target_id, verified)
+        if projected: _db.upsert_forecasts(target_id, projected)
 
         # 7. Decision Intelligence (Phase 5)
         print(f" [Engine] Generating Strategic Decisions for '{self.bu_name}'...")
