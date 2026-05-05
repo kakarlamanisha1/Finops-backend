@@ -3,14 +3,15 @@ import psycopg2
 from psycopg2.extras import RealDictCursor
 import json
 import logging
+import re
 from typing import List, Dict, Any
 import contextlib
 from dotenv import load_dotenv
- 
+
 load_dotenv()
- 
+
 logger = logging.getLogger("DatabaseManager")
- 
+
 # ─── Master Insights Table Columns ───────────────────────────────────────────
 RAW_COLUMNS = [
     "Date", "BU_Name", "BU_ID", "Net_Revenue", "Target_Revenue", "Forecast_Revenue",
@@ -18,32 +19,32 @@ RAW_COLUMNS = [
     "Receivables", "Payables", "Inventory", "Cash_Inflow", "Cash_Outflow",
     "Credit_Sales", "Credit_Purchases", "_source_file"
 ]
- 
+
 INSIGHTS_COLUMNS = [
     "Date", "BU_ID", "BU_Name", "Processing_Status",
     "Net_Revenue", "Target_Revenue", "Forecast_Revenue", "Revenue_vs_Target_Percentage",
     "Total_Expenses", "COGS", "OpEx", "Fixed_Cost", "Variable_Cost", "Travel_Exp",
     "EBITDA", "EBITDA_Percentage", "Net_Profit", "Net_Profit_Percentage", "Margin_Bridge",
     "Cash_Inflow", "Cash_Outflow", "Net_Cash_Flow", "Liquidity_Status",
- 
+
     # --- New Level Architecture KPI Columns ---
     "Current_Ratio", "Quick_Ratio", "Cash_Runway_Days",
     "Cash_Conversion_Cycle", "Net_Working_Capital_Days",
     "Inventory_Turnover", "Asset_Turnover", "Expense_to_Rev_Percentage",
     "Debt_to_Equity_Ratio", "Interest_Coverage_Ratio", "Debt_Service_Coverage_Ratio",
     "Effective_Tax_Rate", "Tax_Payable", "Tax_Provision",
- 
+
     "Receivables", "Payables", "Inventory", "Working_Capital", "DSO", "DPO", "DIO",
     "Customer_Count", "Active_Customers", "Churn_Rate_Percentage",
     "AR_Aging_30", "AR_Aging_60", "AR_Aging_90", "Collection_Efficiency_Pct",
     "AP_Aging_30", "AP_Aging_60", "AP_Aging_90", "Payment_Efficiency_Pct",
- 
+
     "Forecast_Accuracy", "Variance_Amount", "Variance_Percentage", "Forecast_Lower", "Forecast_Upper", "Forecast_Uncertainty",
     "Anomaly_Travel_Flag", "Travel_Z_Score", "Anomaly_Target_Gap_Flag", "Anomaly_EBITDA_High_Flag", "Anomaly_Structural_Flag",
     "Revenue_Growth_Percentage", "OCR_Confidence", "Data_Confidence_Score", "AI_Summary", "Feature_Importance", "Risk_Severity",
     "IC_Elimination_AR", "IC_Elimination_AP", "is_anomaly", "anomaly_score"
 ]
- 
+
 class DatabaseManager:
     """
     Enterprise PostgreSQL Intelligence Manager.
@@ -52,29 +53,29 @@ class DatabaseManager:
     _instance = None
     _initialized = False
     _prefix_cache = set()
- 
+
     def __new__(cls, *args, **kwargs):
         if not cls._instance:
             cls._instance = super(DatabaseManager, cls).__new__(cls)
             cls._instance._initialized = False
         return cls._instance
- 
+
     def __init__(self):
         if self._initialized:
             return
-       
+        
         self.host = os.getenv("POSTGRES_HOST")
         self.db_name = os.getenv("POSTGRES_DB")
         self.user = os.getenv("POSTGRES_USER")
         self.password = os.getenv("POSTGRES_PASSWORD")
         self.port = os.getenv("POSTGRES_PORT")
- 
+
         if not self.host:
             logger.error(" [!] POSTGRES_HOST is missing in .env. Connectivity will fail.")
-       
+        
         self._init_db()
         self._initialized = True
- 
+
     @contextlib.contextmanager
     def _conn(self):
         """Creates a fresh connection to the PostgreSQL instance."""
@@ -89,21 +90,21 @@ class DatabaseManager:
             yield conn
         finally:
             conn.close()
- 
+
     def execute_query(self, sql: str, params: tuple = None):
         """Execute a raw SQL query with automatic connection management."""
         with self._conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(sql, params)
                 conn.commit()
- 
+
     def execute_query_fetch(self, sql: str, params: tuple = None) -> List[tuple]:
         """Execute a SELECT query and return all results."""
         with self._conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(sql, params)
                 return cur.fetchall()
- 
+
     def _init_db(self):
         """Initializes the core control tables (Registry, History, Ingestion Queue)."""
         logger.info(f" [DB] Initializing PostgreSQL Store: {self.db_name}@{self.host}")
@@ -121,7 +122,7 @@ class DatabaseManager:
                         performance_metadata TEXT
                     )
                 """)
- 
+
                 # 2. Ingestion Trackers (Emails/Uploads)
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS Email_data_Extracter (
@@ -141,7 +142,7 @@ class DatabaseManager:
                         processed_at    TIMESTAMP
                     )
                 """)
- 
+
                 # 3. Conversational Memory
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS chat_history (
@@ -152,7 +153,7 @@ class DatabaseManager:
                         timestamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     )
                 """)
- 
+
                 # 4. AI Audit Trail (Security Compliance)
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS chat_audit_log (
@@ -164,7 +165,7 @@ class DatabaseManager:
                         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     )
                 """)
- 
+
                 # 4b. Target Table (Financial Planning & Analysis)
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS targets (
@@ -177,7 +178,7 @@ class DatabaseManager:
                         PRIMARY KEY (Date, BU_Name)
                     )
                 """)
- 
+
                 # 5. BUSINESS UNIT REGISTRY (Hierarchy Root)
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS dim_business_units (
@@ -189,7 +190,7 @@ class DatabaseManager:
                         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     )
                 """)
- 
+
                 # 6. CHART OF ACCOUNTS (Categorization Bridge)
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS dim_accounts (
@@ -200,10 +201,10 @@ class DatabaseManager:
                         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     )
                 """)
- 
+
                 # 7. Unified Modular Tables (Advanced Architecture V5)
                 # These store ALL BU data in single tables for massive scalability.
- 
+
                 # General Ledger (Backbone)
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS gl_entries (
@@ -217,10 +218,11 @@ class DatabaseManager:
                         entry_type VARCHAR(20), -- DEBIT / CREDIT
                         description TEXT,
                         extra_data JSONB,
-                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        CONSTRAINT gl_unique UNIQUE (bu_id, date, account_code, amount, entry_type, description)
                     )
                 """)
- 
+
                 # Accounts Receivable (AR List)
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS ar_transactions (
@@ -237,7 +239,7 @@ class DatabaseManager:
                         CONSTRAINT ar_unique UNIQUE (bu_id, invoice_number, date, amount)
                     )
                 """)
- 
+
                 # Accounts Payable (AP List)
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS ap_transactions (
@@ -253,7 +255,7 @@ class DatabaseManager:
                         CONSTRAINT ap_unique UNIQUE (bu_id, bill_number, date, amount)
                     )
                 """)
- 
+
                 # Cash & Treasury (Cash Flow)
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS cash_transactions (
@@ -269,72 +271,54 @@ class DatabaseManager:
                         CONSTRAINT cash_unique UNIQUE (bu_id, date, amount, description)
                     )
                 """)
- 
-                # 8. Global Serving Tables (New Unified Architecture)
-                # DROP VIEWS first to allow type migrations on underlying columns
-                cur.execute("DROP VIEW IF EXISTS group_insights_view CASCADE")
-                cur.execute("DROP VIEW IF EXISTS group_forecasts_view CASCADE")
 
+                # 7b. Migration: Ensure unique constraints exist for existing tables
+                try:
+                    cur.execute("ALTER TABLE gl_entries ADD CONSTRAINT gl_unique UNIQUE (bu_id, date, account_code, amount, entry_type, description)")
+                except: conn.rollback()
+                try:
+                    cur.execute("ALTER TABLE ar_transactions ADD CONSTRAINT ar_unique UNIQUE (bu_id, invoice_number, date, amount)")
+                except: conn.rollback()
+                try:
+                    cur.execute("ALTER TABLE ap_transactions ADD CONSTRAINT ap_unique UNIQUE (bu_id, bill_number, date, amount)")
+                except: conn.rollback()
+                try:
+                    cur.execute("ALTER TABLE cash_transactions ADD CONSTRAINT cash_unique UNIQUE (bu_id, date, amount, description)")
+                except: conn.rollback()
+
+                # 8. Global Serving Tables (New Unified Architecture)
                 ana_cols_list = []
                 for c in INSIGHTS_COLUMNS:
                     if c in ["Date", "BU_ID"]:
                         continue
-                    # Textual Narrative Columns
-                    if c in ["AI_Summary", "Liquidity_Status", "Processing_Status", "BU_Name", "Feature_Importance", "Risk_Severity", "Margin_Bridge"]:
+                    if c in ["AI_Summary", "Liquidity_Status", "Processing_Status", "BU_Name", "Feature_Importance", "Risk_Severity"]:
                         ana_cols_list.append(f'"{c}" TEXT')
-                    # Boolean / Flag Columns
-                    elif c.startswith("is_") or c.endswith("_Flag") or "Anomaly" in c or c == "is_anomaly":
-                        ana_cols_list.append(f'"{c}" BOOLEAN DEFAULT FALSE')
-                    # Numeric Financial Columns
                     else:
-                        ana_cols_list.append(f'"{c}" NUMERIC(18,2) DEFAULT 0')
-               
+                        ana_cols_list.append(f'"{c}" NUMERIC(18,2)')
+                
                 ana_cols = ", ".join(ana_cols_list)
-               
+                
                 cur.execute(f"""
                     CREATE TABLE IF NOT EXISTS group_insights (
-                        id SERIAL PRIMARY KEY,
-                        "Date" DATE,
-                        "BU_ID" TEXT,
-                        {ana_cols},
+                        id SERIAL PRIMARY KEY, 
+                        "Date" DATE, 
+                        "BU_ID" TEXT, 
+                        {ana_cols}, 
                         analyzed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                         CONSTRAINT group_insights_unique_period UNIQUE ("Date", "BU_ID")
                     )
                 """)
                 cur.execute(f"""
                     CREATE TABLE IF NOT EXISTS group_forecasts (
-                        id SERIAL PRIMARY KEY,
-                        "Date" DATE,
-                        "BU_ID" TEXT,
-                        {ana_cols},
+                        id SERIAL PRIMARY KEY, 
+                        "Date" DATE, 
+                        "BU_ID" TEXT, 
+                        {ana_cols}, 
                         forecast_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     )
                 """)
- 
-                # Dynamic Migration: Ensure all columns exist and have correct types
-                for c in INSIGHTS_COLUMNS:
-                    col_type = 'NUMERIC(18,2)'
-                    if c in ["Processing_Status", "Liquidity_Status", "Margin_Bridge", "AI_Summary", "Risk_Severity", "Feature_Importance", "anomaly_reason"]:
-                        col_type = 'TEXT'
-                    elif c.startswith("is_") or c.endswith("_Flag") or "Anomaly" in c:
-                        col_type = 'BOOLEAN'
-                    
-                    # Add column if not exists
-                    cur.execute(f'ALTER TABLE group_insights ADD COLUMN IF NOT EXISTS "{c}" {col_type}')
-                    cur.execute(f'ALTER TABLE group_forecasts ADD COLUMN IF NOT EXISTS "{c}" {col_type}')
 
-                    # Force type conversion if it's already created as numeric but should be boolean
-                    if col_type == 'BOOLEAN':
-                        cur.execute(f"""
-                            ALTER TABLE group_insights 
-                            ALTER COLUMN "{c}" TYPE BOOLEAN 
-                            USING (CASE WHEN "{c}"::TEXT IN ('1', 'true', 'T') THEN TRUE ELSE FALSE END)
-                        """)
-                        cur.execute(f"""
-                            ALTER TABLE group_forecasts 
-                            ALTER COLUMN "{c}" TYPE BOOLEAN 
-                            USING (CASE WHEN "{c}"::TEXT IN ('1', 'true', 'T') THEN TRUE ELSE FALSE END)
-                        """)
+                # 9. Recommendations (Decision Intelligence)
                 cur.execute("""
                     CREATE TABLE IF NOT EXISTS recommendations (
                         id SERIAL PRIMARY KEY,
@@ -352,18 +336,16 @@ class DatabaseManager:
                 # Migration: Add columns if they don't exist
                 cur.execute("ALTER TABLE recommendations ADD COLUMN IF NOT EXISTS confidence NUMERIC(4, 2) DEFAULT 0.0")
                 cur.execute("ALTER TABLE recommendations ADD COLUMN IF NOT EXISTS roi NUMERIC(10, 2) DEFAULT 0.0")
- 
+
                 # 10. Database Views for RAG and Frontend Compatibility
-                cur.execute("DROP VIEW IF EXISTS group_insights_view CASCADE")
-                cur.execute("CREATE VIEW group_insights_view AS SELECT * FROM group_insights")
-                cur.execute("DROP VIEW IF EXISTS group_forecasts_view CASCADE")
-                cur.execute("CREATE VIEW group_forecasts_view AS SELECT * FROM group_forecasts")
- 
+                cur.execute("CREATE OR REPLACE VIEW group_insights_view AS SELECT * FROM group_insights")
+                cur.execute("CREATE OR REPLACE VIEW group_forecasts_view AS SELECT * FROM group_forecasts")
+
                 conn.commit()
                 logger.info(" [DB] Core Intelligence & Advanced Modular Tables Verified.")
- 
+
     # ─── BU Lifecycle Management ──────────────────────────────────────────────
- 
+
     def _get_prefix(self, bu_name: str) -> str:
         prefix = bu_name.lower().replace(" ", "_").replace("-", "_").strip()
         with self._conn() as conn:
@@ -374,10 +356,10 @@ class DatabaseManager:
                 )
                 conn.commit()
         return prefix
- 
- 
+
+
     # ─── Data Operations (CRUD) ───────────────────────────────────────────────
- 
+
     def upsert_insights(self, bu_name: str, records: List[Dict]):
         if not records: return
         self._get_prefix(bu_name)  # Auto-register BU in registry
@@ -388,7 +370,7 @@ class DatabaseManager:
                     placeholders = ", ".join(["%s"] * len(cols))
                     col_str = ", ".join([f"\"{c}\"" for c in cols])
                     vals = [rec[c] for c in cols]
-                   
+                    
                     # Conflict on (Date, BU_ID)
                     update_stmt = ", ".join([f'"{c}" = EXCLUDED."{c}"' for c in cols])
                     cur.execute(f"""
@@ -397,13 +379,13 @@ class DatabaseManager:
                         {update_stmt}
                     """, vals)
                 conn.commit()
- 
+
     def upsert_targets(self, records: List[Dict]):
         """Upserts financial targets (AOP) for BUs."""
         if not records: return
         sql = """
             INSERT INTO targets ("date", "bu_name", "target_revenue", "target_ebitda", "target_cash")
-            VALUES (%(date)s, %(bu_target)s, %(target_revenue)s, %(target_ebitda)s, %(target_cash)s)
+            VALUES (%(date)s, %(bu_id)s, %(target_revenue)s, %(target_ebitda)s, %(target_cash)s)
             ON CONFLICT ("date", "bu_name") DO UPDATE SET
                 "target_revenue" = EXCLUDED.target_revenue,
                 "target_ebitda" = EXCLUDED.target_ebitda,
@@ -413,11 +395,9 @@ class DatabaseManager:
         with self._conn() as conn:
             with conn.cursor() as cur:
                 for row in records:
-                    # Flexible check for bu_name or bu_id
-                    row['bu_target'] = row.get('bu_name') or row.get('bu_id')
                     cur.execute(sql, row)
                 conn.commit()
- 
+
     def upsert_forecasts(self, bu_name: str, records: List[Dict]):
         if not records: return
         with self._conn() as conn:
@@ -431,7 +411,7 @@ class DatabaseManager:
                     vals = [rec[c] for c in cols]
                     cur.execute(f"INSERT INTO group_forecasts ({col_str}) VALUES ({placeholders})", vals)
                 conn.commit()
- 
+
     def fetch_insights(self, bu_name: str) -> List[Dict]:
         try:
             with self._conn() as conn:
@@ -442,7 +422,7 @@ class DatabaseManager:
         except Exception as e:
             logger.warning(f" [DB] Insights table fetch failed for {bu_name}: {e}")
             return []
- 
+
     def fetch_all_insights(self, limit: int = 20) -> List[Dict]:
         try:
             with self._conn() as conn:
@@ -453,7 +433,7 @@ class DatabaseManager:
         except Exception as e:
             logger.warning(f" [DB] Global insights fetch failed: {e}")
             return []
- 
+
     def fetch_forecasts(self, bu_name: str) -> List[Dict]:
         try:
             with self._conn() as conn:
@@ -464,10 +444,10 @@ class DatabaseManager:
         except Exception as e:
             logger.warning(f" [DB] Forecasts table fetch failed for {bu_name}: {e}")
             return []
- 
- 
+
+
     # ─── Unified Modular Data Access ──────────────────────────────────────────
- 
+
     def upsert_gl(self, entries: List[Dict]):
         if not entries: return
         with self._conn() as conn:
@@ -482,21 +462,24 @@ class DatabaseManager:
                         ON CONFLICT DO NOTHING
                     """, vals)
                 conn.commit()
- 
+
     def fetch_gl(self, bu_name: str) -> List[Dict]:
         with self._conn() as conn:
             from psycopg2.extras import RealDictCursor
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute("SELECT * FROM gl_entries WHERE bu_id = %s ORDER BY date ASC", (bu_name,))
+                if str(bu_name).lower() in ("all", "all bu", "zamil_group"):
+                    cur.execute("SELECT * FROM gl_entries ORDER BY date ASC")
+                else:
+                    cur.execute("SELECT * FROM gl_entries WHERE bu_id = %s ORDER BY date ASC", (bu_name,))
                 return [dict(r) for r in cur.fetchall()]
- 
+
     def fetch_targets(self, bu_name: str) -> List[Dict]:
         with self._conn() as conn:
             from psycopg2.extras import RealDictCursor
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute("SELECT * FROM targets WHERE BU_Name = %s ORDER BY Date ASC", (bu_name,))
                 return [dict(r) for r in cur.fetchall()]
- 
+
     def upsert_ar(self, transactions: List[Dict]):
         if not transactions: return
         with self._conn() as conn:
@@ -511,14 +494,17 @@ class DatabaseManager:
                         ON CONFLICT DO NOTHING
                     """, vals)
                 conn.commit()
- 
+
     def fetch_ar(self, bu_name: str) -> List[Dict]:
         with self._conn() as conn:
             from psycopg2.extras import RealDictCursor
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute("SELECT * FROM ar_transactions WHERE bu_id = %s ORDER BY date ASC", (bu_name,))
+                if str(bu_name).lower() in ("all", "all bu", "zamil_group"):
+                    cur.execute("SELECT * FROM ar_transactions ORDER BY date ASC")
+                else:
+                    cur.execute("SELECT * FROM ar_transactions WHERE bu_id = %s ORDER BY date ASC", (bu_name,))
                 return [dict(r) for r in cur.fetchall()]
- 
+
     def upsert_ap(self, transactions: List[Dict]):
         if not transactions: return
         with self._conn() as conn:
@@ -533,14 +519,17 @@ class DatabaseManager:
                         ON CONFLICT DO NOTHING
                     """, vals)
                 conn.commit()
- 
+
     def fetch_ap(self, bu_name: str) -> List[Dict]:
         with self._conn() as conn:
             from psycopg2.extras import RealDictCursor
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute("SELECT * FROM ap_transactions WHERE bu_id = %s ORDER BY date ASC", (bu_name,))
+                if str(bu_name).lower() in ("all", "all bu", "zamil_group"):
+                    cur.execute("SELECT * FROM ap_transactions ORDER BY date ASC")
+                else:
+                    cur.execute("SELECT * FROM ap_transactions WHERE bu_id = %s ORDER BY date ASC", (bu_name,))
                 return [dict(r) for r in cur.fetchall()]
- 
+
     def upsert_cash(self, transactions: List[Dict]):
         if not transactions: return
         with self._conn() as conn:
@@ -555,22 +544,25 @@ class DatabaseManager:
                         ON CONFLICT DO NOTHING
                     """, vals)
                 conn.commit()
- 
+
     def fetch_cash(self, bu_name: str) -> List[Dict]:
         with self._conn() as conn:
             from psycopg2.extras import RealDictCursor
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
-                cur.execute("SELECT * FROM cash_transactions WHERE bu_id = %s ORDER BY date ASC", (bu_name,))
+                if str(bu_name).lower() in ("all", "all bu", "zamil_group"):
+                    cur.execute("SELECT * FROM cash_transactions ORDER BY date ASC")
+                else:
+                    cur.execute("SELECT * FROM cash_transactions WHERE bu_id = %s ORDER BY date ASC", (bu_name,))
                 return [dict(r) for r in cur.fetchall()]
- 
+
     # ─── Ingestion Logging ───────────────────────────────────────────────────
- 
+
     def log_extraction(self, id, file_name, origin, subject, sender, records, status, error=None):
         with self._conn() as conn:
             with conn.cursor() as cur:
                 cur.execute("""
                     INSERT INTO Email_data_Extracter (
-                        id, source_file, source_type, source_origin,
+                        id, source_file, source_type, source_origin, 
                         email_subject, email_sender, record_count, status, error_message,
                         processed_at
                     ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
@@ -588,11 +580,11 @@ class DatabaseManager:
         """
         conn = self._conn()
         cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
-       
+        
         try:
             # Aggregate GL metrics (Revenue, COGS, OpEx)
             cur.execute("""
-                SELECT
+                SELECT 
                     SUM(CASE WHEN account_code = 'REV_100' THEN amount ELSE 0 END) as Net_Revenue,
                     SUM(CASE WHEN account_code = 'EXP_200' THEN amount ELSE 0 END) as COGS,
                     SUM(CASE WHEN account_code = 'EXP_300' THEN amount ELSE 0 END) as OpEx,
@@ -600,53 +592,77 @@ class DatabaseManager:
                 FROM gl_entries WHERE bu_id = %s
             """, (bu_id,))
             gl = cur.fetchone()
-           
+            
             # Aggregate AR metrics (Receivables, Aging)
             cur.execute("""
-                SELECT
+                SELECT 
                     SUM(amount) as Receivables,
                     AVG(CASE WHEN due_date IS NOT NULL THEN CURRENT_DATE - due_date ELSE 0 END) as DSO,
                     SUM(CASE WHEN due_date IS NOT NULL AND (CURRENT_DATE - due_date) > 60 THEN amount ELSE 0 END) as Overdue_60
                 FROM ar_transactions WHERE bu_id = %s
             """, (bu_id,))
             ar = cur.fetchone()
-           
+            
             # Aggregate CASH metrics
             cur.execute("""
-                SELECT
+                SELECT 
                     SUM(amount) as Net_Cash_Flow
                 FROM cash_transactions WHERE bu_id = %s
             """, (bu_id,))
             cash = cur.fetchone()
-           
+            
             return {**(gl or {}), **(ar or {}), **(cash or {})}
         finally:
             conn.close()
- 
+
     def resolve_bu_id(self, bu_name: str) -> str:
-        """Finds an existing BU_ID or auto-creates one (e.g. BU006)."""
+        """
+        Enterprise-Grade BU Resolution:
+        1. Normalizes names (Zamil Construction -> Zamil_Construction)
+        2. Checks if input is already a known ID (BU001)
+        3. Checks if name matches a known BU_Name
+        4. Auto-creates a new stable ID if no match found
+        """
         if not bu_name or str(bu_name).lower() in ["null", "none", "nan", "", "n/a"]:
             return "ZAMIL_GROUP"
-       
-        clean_name = bu_name.strip()
+        
+        if str(bu_name).lower() == "all bu":
+            return "All BU"
+        
+        # Normalize: Spaces to Underscores, Trim, etc.
+        clean_name = str(bu_name).strip().replace(" ", "_")
+        
         try:
             with self._conn() as conn:
                 with conn.cursor() as cur:
-                    # 1. Look for existing
-                    cur.execute("SELECT bu_id FROM dim_business_units WHERE bu_name = %s", (clean_name,))
+                    # [GATE 1] Exact ID Match (Input is already 'BU001')
+                    cur.execute("SELECT bu_id FROM dim_business_units WHERE bu_id = %s", (clean_name,))
                     row = cur.fetchone()
                     if row: return row[0]
-                   
-                    # 2. Generate New ID
+
+                    # [GATE 2] Case-Insensitive Name Match
+                    cur.execute("SELECT bu_id FROM dim_business_units WHERE LOWER(bu_name) = LOWER(%s) OR LOWER(bu_name) = LOWER(%s)", 
+                                (clean_name, clean_name.replace("_", " ")))
+                    row = cur.fetchone()
+                    if row: return row[0]
+
+                    # [GATE 4] NEW ENTITY CREATION
+                    # Generate New ID
                     cur.execute("SELECT bu_id FROM dim_business_units WHERE bu_id LIKE 'BU%' ORDER BY bu_id DESC LIMIT 1")
                     last_id = cur.fetchone()
                     if last_id:
-                        num = int(last_id[0].replace("BU", "")) + 1
+                        num_part = re.sub(r'\D', '', last_id[0])
+                        num = int(num_part) + 1 if num_part else 1
                         new_id = f"BU{num:03d}"
                     else:
                         new_id = "BU001"
-                   
-                    # 3. Auto-Insert (Defaulting to Group Level 1)
+                    
+                    # Ensure ZAMIL_GROUP root exists
+                    try:
+                        cur.execute("INSERT INTO dim_business_units (bu_id, bu_name) VALUES ('ZAMIL_GROUP', 'Zamil Group') ON CONFLICT DO NOTHING")
+                    except: pass
+                    
+                    # Auto-Insert
                     cur.execute("""
                         INSERT INTO dim_business_units (bu_id, bu_name, parent_bu_id, level)
                         VALUES (%s, %s, 'ZAMIL_GROUP', 1)
@@ -656,7 +672,7 @@ class DatabaseManager:
         except Exception as e:
             logger.error(f" [DB] BU Resolution failed for {bu_name}: {e}")
             return "ZAMIL_GROUP"
- 
+
     def fetch_recursive_children(self, parent_id: str) -> List[str]:
         """Returns the list of all descendant BU_IDs using recursive CTE."""
         try:
@@ -673,7 +689,7 @@ class DatabaseManager:
                     """, (parent_id,))
                     return [r[0] for r in cur.fetchall()]
         except: return [parent_id]
- 
+
     def list_bus(self) -> List[str]:
         """Returns the list of human-readable BU names for UI registry."""
         with self._conn() as conn:
@@ -682,7 +698,7 @@ class DatabaseManager:
                 res = [r[0] for r in cur.fetchall()]
             conn.close()
             return res
- 
+
     def get_all_bu_ids(self) -> List[str]:
         """Returns the machine-readable BU IDs."""
         with self._conn() as conn:
@@ -691,12 +707,12 @@ class DatabaseManager:
                 res = [r[0] for r in cur.fetchall()]
             conn.close()
             return res
- 
- 
- 
- 
+
+
+
+
     # ─── Chat History Store ───────────────────────────────────────────────────
- 
+
     def save_chat(self, session_id: str, question: str, answer: str):
         with self._conn() as conn:
             with conn.cursor() as cur:
@@ -705,13 +721,13 @@ class DatabaseManager:
                     (session_id, question, answer)
                 )
                 conn.commit()
- 
+
     def clear_history(self, session_id: str):
         with self._conn() as conn:
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM chat_history WHERE session_id = %s", (session_id,))
                 conn.commit()
- 
+
     def is_extraction_processed(self, extraction_id: str) -> bool:
         """Checks if a document has already been successfully processed."""
         try:
@@ -725,16 +741,14 @@ class DatabaseManager:
                     return row is not None and row[0] == 'COMPLETED'
         except:
             return False
- 
+
     def fetch_ingestion_logs(self, limit: int = 100) -> List[Dict[str, Any]]:
         """Retrieves history of processed financial documents."""
         with self._conn() as conn:
             with conn.cursor(cursor_factory=RealDictCursor) as cur:
                 cur.execute("""
-                    SELECT * FROM Email_data_Extracter
-                    ORDER BY processed_at DESC
+                    SELECT * FROM Email_data_Extracter 
+                    ORDER BY processed_at DESC 
                     LIMIT %s
                 """, (limit,))
                 return [dict(r) for r in cur.fetchall()]
- 
- 

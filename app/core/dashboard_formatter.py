@@ -850,10 +850,11 @@ def build_radar_data(latest: dict) -> list:
 
 # ─── Master Entry Point ───────────────────────────────────────────────────────
 
-def format_dashboard(matrix: list, time_filter: str = "MTD", mode: str = "Forecast") -> dict:
+def format_dashboard(matrix: list, time_filter: str = "MTD", mode: str = "Forecast", leaderboard_records: list = None) -> dict:
     """
-    Takes raw DB rows, returns fully shaped frontend payload.
-    All $ values are in native units ($); the frontend renders $K via _fmt_currency.
+    Orchestrates the conversion of DB records into a CFO-ready dashboard payload.
+    - matrix: list of dicts (Processing_Status: Verified/Projected)
+    - leaderboard_records: Optional list of raw records for BU ranking
     """
     if not matrix:
         return {}

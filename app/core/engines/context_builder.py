@@ -53,10 +53,19 @@ class FinancialContextBuilder:
         cash_out = 0
 
         if not gl.empty:
-            # Simple heuristic: filter by account name/code if possible, 
-            # for now following the user's requested structure logic
-            revenue = gl[gl['account_code'].str.contains('REV', case=False, na=False)]['amount'].sum()
-            expenses = gl[gl['account_code'].str.contains('EXP', case=False, na=False)]['amount'].sum()
+            # Hybrid Classification Logic (V6 - Account Name + Entry Type Aware)
+            # We look for REV in code, but also check for CREDIT entries.
+            # For expenses, we look for EXP/COGS in name or DEBIT entries.
+            rev_mask = (gl['account_code'].str.contains('REV', case=False, na=False)) | \
+                       (gl['account_name'].str.contains('Revenue', case=False, na=False)) | \
+                       (gl['entry_type'] == 'CREDIT')
+            
+            exp_mask = (gl['account_code'].str.contains('EXP', case=False, na=False)) | \
+                       (gl['account_name'].str.contains('COGS|Expense|OpEx', case=False, na=False)) | \
+                       (gl['entry_type'] == 'DEBIT')
+
+            revenue = gl[rev_mask]['amount'].sum()
+            expenses = gl[exp_mask]['amount'].sum()
 
         if not ar.empty:
             receivables = ar[ar['status'].isin(['PENDING', 'OVERDUE'])]['amount'].sum()

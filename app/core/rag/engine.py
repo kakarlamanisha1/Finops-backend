@@ -141,87 +141,86 @@ class RagEngine:
         
         return output
 
-    def _parse_time_clause(self, query: str) -> Optional[str]:
+    def _get_table_cols(self, table: str) -> Dict[str, str]:
+        """Maps logical columns to table-specific physical columns (Case Sensitivity)."""
+        if table in ["group_insights_view", "group_forecasts_view"]:
+            return {"date": '"Date"', "bu_id": '"BU_ID"', "bu_name": '"BU_Name"', "revenue": '"Net_Revenue"', "target": '"Target_Revenue"'}
+        return {"date": "date", "bu_id": "bu_id", "bu_name": "bu_name", "amount": "amount", "status": "status"}
+
+    def _parse_time_clause(self, query: str, date_col: str = '"Date"') -> Optional[str]:
         """Deterministic extraction of timeframes."""
         q = query.lower()
-        if "last 6 months" in q: return "\"Date\" >= CURRENT_DATE - INTERVAL '6 months'"
-        if "last 3 months" in q: return "\"Date\" >= CURRENT_DATE - INTERVAL '3 months'"
-        if "this year" in q: return "EXTRACT(YEAR FROM \"Date\") = EXTRACT(YEAR FROM CURRENT_DATE)"
-        if "last year" in q: return "EXTRACT(YEAR FROM \"Date\") = EXTRACT(YEAR FROM CURRENT_DATE) - 1"
+        if "last 6 months" in q: return f"{date_col} >= CURRENT_DATE - INTERVAL '6 months'"
+        if "last 3 months" in q: return f"{date_col} >= CURRENT_DATE - INTERVAL '3 months'"
+        if "this year" in q: return f"EXTRACT(YEAR FROM {date_col}) = EXTRACT(YEAR FROM CURRENT_DATE)"
+        if "last year" in q: return f"EXTRACT(YEAR FROM {date_col}) = EXTRACT(YEAR FROM CURRENT_DATE) - 1"
+        if "this month" in q: return f"EXTRACT(MONTH FROM {date_col}) = EXTRACT(MONTH FROM CURRENT_DATE) AND EXTRACT(YEAR FROM {date_col}) = EXTRACT(YEAR FROM CURRENT_DATE)"
         return None
 
     def _build_safe_sql(self, intent: str, entity: str, query: str, time_filter: str = None) -> str:
         """Determines the correct SQL template. ZERO LLM interaction for SQL string."""
         q = query.lower()
-        entity_filter = f"\"BU_Name\" = '{entity}'" if entity != "ALL" else "1=1"
-        bu_id_filter = f"bu_id = '{entity}'" if entity != "ALL" else "1=1"
-        t_filter = f"AND {time_filter}" if time_filter else ""
         
-        # --- HIERARCHY AWARENESS ---
-        # If entity is a group/parent, fetch all child IDs recursively
-        if entity == "ZAMIL_GROUP":
-            target_ids = self.db.fetch_recursive_children("ZAMIL_GROUP")
-            if not target_ids:
-                # Fallback to all active IDs if Group itself isn't in registry
-                target_ids = self.db.get_all_bu_ids()
-            
-            if len(target_ids) > 1:
-                id_filter = f"IN {tuple(target_ids)}"
-            elif len(target_ids) == 1:
-                id_filter = f"= '{target_ids[0]}'"
+        # ─── HIERARCHY AWARENESS ───
+        if entity == "ZAMIL_GROUP" or entity == "ALL":
+            target_ids = self.db.get_all_bu_ids()
+            if target_ids:
+                id_filter_val = f"IN {tuple(target_ids)}" if len(target_ids) > 1 else f"IN ('{target_ids[0]}')"
             else:
-                id_filter = "IS NOT NULL" # Broad fallback
+                id_filter_val = "IS NOT NULL"
         else:
-            id_filter = f"= '{entity}'"
+            id_filter_val = f"= '{entity}'"
 
-        # Safe SQL Templates (Using stable BU_ID)
-        templates = {
-            "SUMMARY": f"SELECT * FROM group_insights_view WHERE \"bu_id\" {id_filter} {f'AND {time_filter}' if time_filter else ''} ORDER BY \"Date\" DESC",
-            "AR": f"SELECT * FROM ar_transactions WHERE \"bu_id\" {id_filter} {f'AND {time_filter}' if time_filter else ''} ORDER BY \"date\" DESC",
-            "AP": f"SELECT * FROM ap_transactions WHERE \"bu_id\" {id_filter} {f'AND {time_filter}' if time_filter else ''} ORDER BY \"date\" DESC",
-            "CASH": f"SELECT * FROM cash_transactions WHERE \"bu_id\" {id_filter} {f'AND {time_filter}' if time_filter else ''} ORDER BY \"date\" DESC",
-            "GL": f"SELECT * FROM gl_entries WHERE \"bu_id\" {id_filter} {f'AND {time_filter}' if time_filter else ''} ORDER BY \"date\" DESC"
-        }
-
-        # 1. TOP PERFORMERS (Ranking)
-        if "top" in q or "best" in q or "highest" in q:
-            return f"SELECT \"BU_Name\", SUM(\"Net_Revenue\") as \"Net_Revenue\" FROM group_insights_view WHERE {time_filter if time_filter else '1=1'} GROUP BY \"BU_Name\" ORDER BY \"Net_Revenue\" DESC LIMIT 5"
-
-        # 2. TRENDS (Time Series)
-        if "trend" in q or "over time" in q:
-            return f"SELECT \"Date\", SUM(\"Net_Revenue\") as \"Net_Revenue\", SUM(\"Net_Cash_Flow\") as \"Net_Cash_Flow\" FROM group_insights_view WHERE \"bu_id\" {id_filter} {f'AND {time_filter}' if time_filter else ''} GROUP BY \"Date\" ORDER BY \"Date\" ASC"
-
-        # 3. TRANSACTIONS (Modular Tables)
-        if "invoice" in q or "receivable" in q:
-            return templates["AR"] + " LIMIT 15"
-        if "bill" in q or "payable" in q:
-            return templates["AP"] + " LIMIT 15"
-
-        # 4. STANDARD METRICS (Aggregated)
-        if intent == "METRIC":
-            return f"""
-                SELECT 
-                    "BU_Name", 
-                    SUM("Net_Revenue") as "Net_Revenue", 
-                    SUM("Target_Revenue") as "Target_Revenue",
-                    SUM("Receivables") as "Receivables",
-                    SUM("Payables") as "Payables",
-                    SUM("Cash_Inflow") as "Cash_Inflow",
-                    SUM("Cash_Outflow") as "Cash_Outflow",
-                    MAX("Date") as "Date"
-                FROM group_insights_view 
-                WHERE "bu_id" {id_filter} {f'AND {time_filter}' if time_filter else ''}
-                GROUP BY "BU_Name"
-            """
-        
-        if intent == "FORECAST":
-            return f"SELECT * FROM group_forecasts_view WHERE \"bu_id\" {id_filter} ORDER BY \"Date\" ASC LIMIT 12"
+        # Templates mapping with correct casing
+        def get_sql(table, cols, extra_where="", order_col="date"):
+            t_filter = f"AND {self._parse_time_clause(query, cols['date'])}" if "this month" in q or "last month" in q or "year" in q else ""
+            if time_filter:
+                # Use a temporary variable to avoid backslash in f-string
+                clean_filter = time_filter.replace('"Date"', cols['date'])
+                t_filter = f"AND {clean_filter}"
             
-        if intent == "DECISION":
-            return f"SELECT * FROM recommendations WHERE \"bu_id\" {id_filter} ORDER BY priority DESC LIMIT 5"
+            return f"SELECT * FROM {table} WHERE {cols['bu_id']} {id_filter_val} {extra_where} {t_filter} ORDER BY {cols[order_col]} DESC"
 
-        # Default fallback
-        return templates["SUMMARY"] + " LIMIT 10"
+        # 1. STRATEGIC / RISK (High Priority)
+        if "anomaly" in q or "unusual" in q or "risk" in q:
+            cols = self._get_table_cols("group_insights_view")
+            return f"SELECT * FROM group_insights_view WHERE {cols['bu_id']} {id_filter_val} AND (\"is_anomaly\" = TRUE OR \"anomaly_score\" > 0.5) ORDER BY {cols['date']} DESC LIMIT 10"
+
+        if "runway" in q or "burn" in q or "cash scenario" in q:
+            cols = self._get_table_cols("group_insights_view")
+            return f"SELECT {cols['date']}, \"Net_Cash_Flow\", \"Liquidity_Status\", \"Cash_Runway_Days\" FROM group_insights_view WHERE {cols['bu_id']} {id_filter_val} ORDER BY {cols['date']} DESC LIMIT 12"
+
+        if "variance" in q or "gap" in q or "missing" in q:
+            cols = self._get_table_cols("group_insights_view")
+            return f"SELECT {cols['date']}, {cols['bu_name']}, {cols['revenue']}, {cols['target']}, ({cols['revenue']} - {cols['target']}) as variance FROM group_insights_view WHERE {cols['bu_id']} {id_filter_val} ORDER BY {cols['date']} DESC LIMIT 10"
+
+        # 2. TRANSACTIONS (AR/AP/GL)
+        if "invoice" in q or "receivable" in q or "overdue" in q:
+            extra = "AND status = 'OVERDUE'" if "overdue" in q else ""
+            return get_sql("ar_transactions", self._get_table_cols("ar_transactions"), extra) + " LIMIT 15"
+        
+        if "bill" in q or "payable" in q:
+            return get_sql("ap_transactions", self._get_table_cols("ap_transactions")) + " LIMIT 15"
+
+        if "expense" in q or "overspending" in q or "cost center" in q:
+            return get_sql("gl_entries", self._get_table_cols("gl_entries")) + " LIMIT 20"
+
+        # 3. FORECASTS
+        if intent == "FORECAST" or "projected" in q or "forecast" in q or "next quarter" in q:
+            cols = self._get_table_cols("group_forecasts_view")
+            return f"SELECT * FROM group_forecasts_view WHERE {cols['bu_id']} {id_filter_val} ORDER BY {cols['date']} ASC LIMIT 12"
+
+        # 4. SUMMARIES / METRICS
+        if "top" in q or "best" in q or "highest" in q:
+            cols = self._get_table_cols("group_insights_view")
+            return f"SELECT {cols['bu_name']}, SUM({cols['revenue']}) as total_rev FROM group_insights_view GROUP BY {cols['bu_name']} ORDER BY total_rev DESC LIMIT 5"
+
+        if intent == "DECISION":
+            return f"SELECT * FROM recommendations WHERE bu_id {id_filter_val} ORDER BY priority DESC LIMIT 5"
+
+        # Default fallback to Summary
+        cols = self._get_table_cols("group_insights_view")
+        return f"SELECT * FROM group_insights_view WHERE {cols['bu_id']} {id_filter_val} ORDER BY {cols['date']} DESC LIMIT 10"
 
     def _handle_chat(self, question: str, thought_steps: List[Dict], start_time: float) -> Dict:
         # Give LLM a snapshot of core company data so it's grounded even in chat
@@ -316,16 +315,16 @@ Question: {question}
             )
             raw_gen = json.loads(response.get('body').read())['generation'].strip()
             
-            # Use regex to find the JSON block and parse it with strict=False
-            # to handle unescaped control characters from the LLM.
-            match = re.search(r'(\{.*\})', raw_gen, re.DOTALL)
+            # Robust JSON extraction (handles markdown blocks and noise)
+            match = re.search(r'\{.*\}', raw_gen, re.DOTALL)
             if match:
                 try:
-                    return json.loads(match.group(1), strict=False)
-                except Exception as json_err:
-                    logger.error(f" [RAG] JSON nested parse failed: {json_err}")
+                    # strict=False allows control characters like newlines in strings
+                    return json.loads(match.group(0), strict=False)
+                except json.JSONDecodeError:
+                    # Fallback: if JSON fails, return narrative as string
+                    return {"narrative": raw_gen, "predictions": []}
             
-            # Fallback if no clean JSON found
             return {"narrative": raw_gen, "predictions": []}
         except Exception as e:
             logger.error(f" [RAG] AI Predictions failed: {e}")
@@ -379,8 +378,9 @@ Question: {question}
         if best_match:
             return best_match[1]
                 
-        # 3. NO MATCH FOUND -> Avoid Hallucination
-        return "UNKNOWN"
+        # 3. FALLBACK TO GROUP (Instead of UNKNOWN)
+        # If no specific BU is mentioned, default to consolidated Group view
+        return "ZAMIL_GROUP"
 
     def _sanitize_data(self, data: Any) -> Any:
         from decimal import Decimal

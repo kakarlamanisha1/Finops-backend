@@ -65,9 +65,10 @@ async def get_formatted_dashboard(bu_name: str, mode: str = "Forecast", time_fil
         bu_name = db.resolve_bu_id(bu_name.replace(" ", "_"))
 
     try:
-        if bu_name == "All BU":
+        if bu_name.lower() == "all bu":
             # [ALL BU MODE] Fetch aggregated global data
-            all_records = aggregator.get_global_dashboard()
+            all_records, leaderboard_raw = aggregator.get_global_dashboard()
+            print(f" [Dashboard] Global Aggregator returned {len(all_records)} consolidated records and {len(leaderboard_raw)} raw records.")
             # If mode is Actual, filter out projections
             if mode.lower() == "actual":
                 today = datetime.now().strftime('%Y-%m-%d')
@@ -75,6 +76,7 @@ async def get_formatted_dashboard(bu_name: str, mode: str = "Forecast", time_fil
         else:
             # [SINGLE BU MODE] Normal fetch
             historical = db.fetch_insights(bu_name)
+            leaderboard_raw = None
             if mode.lower() == "actual":
                 today = datetime.now().strftime('%Y-%m-%d')
                 all_records = [r for r in historical if str(r.get('Date')) <= today]
@@ -104,7 +106,7 @@ async def get_formatted_dashboard(bu_name: str, mode: str = "Forecast", time_fil
                 detail=f"No data found for '{bu_name}'. Please upload financial files first."
             )
             
-        payload = format_dashboard(all_records, time_filter=time_filter.upper(), mode=mode)
+        payload = format_dashboard(all_records, time_filter=time_filter.upper(), mode=mode, leaderboard_records=leaderboard_raw)
         
         # --- GENERATE TRULY DYNAMIC AI SUMMARY (Live LLM) ---
         # Instead of the static rule-based one, we use Llama 3 for a human-like briefing
@@ -115,6 +117,9 @@ async def get_formatted_dashboard(bu_name: str, mode: str = "Forecast", time_fil
                 mode=mode
             )
             payload["ai_summary"] = live_summary
+
+        from app.core.ai_governance_config import ai_gov
+        payload["governance_stats"] = ai_gov.get_stats()
 
         from fastapi.encoders import jsonable_encoder
         return jsonable_encoder({"bu": bu_name, "status": "ok", **payload})
@@ -129,6 +134,8 @@ async def get_formatted_dashboard(bu_name: str, mode: str = "Forecast", time_fil
 @router.get("/dashboard/{bu_name}")
 async def get_raw_dashboard(bu_name: str):
     """Returns raw intelligence rows merged from history and future."""
+    if bu_name.lower() != "all bu":
+        bu_name = db.resolve_bu_id(bu_name.replace(" ", "_"))
     try:
         historical = db.fetch_insights(bu_name)
         projections = db.fetch_forecasts(bu_name)
@@ -155,12 +162,11 @@ async def simulate_scenario(
     Handles 'All BU' by using a consolidated group-wide baseline.
     """
     if bu_name.lower() != "all bu":
-        # Resolve human name to stable ID (e.g. Zamil Construction -> BU001)
         bu_name = db.resolve_bu_id(bu_name.replace(" ", "_"))
     try:
-        if bu_name == "All BU":
+        if bu_name.lower() == "all bu":
             # Use MasterAggregator to get the group-wide latest baseline
-            records = aggregator.get_global_dashboard()
+            records, _ = aggregator.get_global_dashboard()
             # Filter for latest Verified month
             records = [r for r in records if r.get('Processing_Status') == 'Verified']
         else:
@@ -220,10 +226,9 @@ async def get_anomalies(bu_name: str):
     Anomaly Detection: Aggregates flags across all BUs if 'All BU' is selected.
     """
     if bu_name.lower() != "all bu":
-        # Resolve human name to stable ID (e.g. Zamil Construction -> BU001)
         bu_name = db.resolve_bu_id(bu_name.replace(" ", "_"))
     try:
-        if bu_name == "All BU":
+        if bu_name.lower() == "all bu":
             # Fetch all units and aggregate their real anomalies
             bus = pipeline.list_available_bus()
             bus = [b for b in bus if b.lower() != "all bu"]
@@ -287,7 +292,6 @@ async def get_ai_predictions(bu_name: str, context: Dict = None):
     into a forward-looking prediction report using Llama 3.
     """
     if bu_name.lower() != "all bu":
-        # Resolve human name to stable ID (e.g. Zamil Construction -> BU001)
         bu_name = db.resolve_bu_id(bu_name.replace(" ", "_"))
     try:
         # ─── NEW: Hybrid Intelligence Injection ───────────────────
