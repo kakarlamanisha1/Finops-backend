@@ -35,5 +35,5 @@ services:
 #     environment:
 #       POSTGRES_HOST: finops-db
 #       REDIS_HOST: finops-redis
-# volumes:
-#   postgres_data:
+volumes:
+  postgres_data:
