@@ -9,10 +9,10 @@ class IntentAgent:
     def detect(self, query: str) -> str:
         prompt = f"""<|begin_of_text|><|start_header_id|>system<|end_header_id|>
 Classify the CFO's intent into ONE category:
-- METRIC: Basic data lookups (Revenue, DSO, Cash Flow, AR, AP)
-- FORECAST: Future-looking queries or trends
-- DECISION: Strategic advice or recommendations
-- RISK: Security, anomalies, or financial red flags
+- METRIC: Basic data lookups (Revenue, DSO, Cash Flow, AR, AP, Trends)
+- FORECAST: Future projections, next quarter outlook, or growth trends
+- DECISION: Strategic advice, optimization, or "What should I do?"
+- RISK: Security, anomalies, cash flow risk, or overdue payments
 - CONVERSATIONAL: Greetings, help, or non-financial chat.
 
 Query: {query}
@@ -45,12 +45,15 @@ class MetricEngine:
             }
 
         # Insight Summary Math
-        rev = sum(float(r.get('Net_Revenue', 0) or 0) for r in data)
+        rev = sum(float(r.get('Net_Revenue') or r.get('total_rev') or 0) for r in data)
         target = sum(float(r.get('Target_Revenue', 0) or 0) for r in data)
-        ar = sum(float(r.get('Receivables', 0) or 0) for r in data)
-        ap = sum(float(r.get('Payables', 0) or 0) for r in data)
+        ar = sum(float(r.get('Receivables') or r.get('Receivable_Balance', 0) or 0) for r in data)
+        ap = sum(float(r.get('Payables') or r.get('Payable_Balance', 0) or 0) for r in data)
         inflow = sum(float(r.get('Cash_Inflow', 0) or 0) for r in data)
         outflow = sum(float(r.get('Cash_Outflow', 0) or 0) for r in data)
+        
+        # New Strategic Metrics
+        runway = max([float(r.get('Cash_Runway_Days', 0) or 0) for r in data]) if data else 0
         anomalies = sum(1 for r in data if r.get('is_anomaly') is True or (r.get('anomaly_score') or 0) > 0.5)
         
         return {
@@ -60,6 +63,7 @@ class MetricEngine:
             "performance_pct": round((rev / target * 100), 1) if target > 0 else 0,
             "dso": round(sum(float(r.get('DSO', 0) or 0) for r in data) / len(data), 1) if len(data) > 0 else 0,
             "cash_flow": round(inflow - outflow, 2),
+            "runway_days": runway,
             "ar": round(ar, 2),
             "ap": round(ap, 2),
             "anomaly_count": anomalies,
@@ -76,6 +80,8 @@ class ReasoningEngine:
         if metrics.get("dso", 0) > 45: insights.append("DSO Alert: Receivables collection exceeds 45-day target.")
         if metrics.get("cash_flow", 0) < 0: insights.append("Liquidity Warning: Negative net cash flow detected.")
         if metrics.get("performance_pct", 100) < 90: insights.append("Revenue Gap: Performance is below 90% of target.")
+        if metrics.get("runway_days", 365) < 90: insights.append("Cash Runway: Liquidity is tight with less than 90 days of runway.")
+        if metrics.get("anomaly_count", 0) > 0: insights.append(f"Risk Alert: {metrics['anomaly_count']} financial anomalies detected in the period.")
         
         if not insights: insights.append("Financial position is stable based on current data.")
         return insights
