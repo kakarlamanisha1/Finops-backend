@@ -222,6 +222,8 @@ class GraphEmailMonitor:
 
         if work_list:
             logger.info(f" [Graph] Found {len(work_list)} email(s) with attachments. Analyzing keywords...")
+            # Set to Processing to trigger the UI notification toast
+            sync_status["status"] = "Processing"
             self.download_attachments(work_list)
             # Finish only after ALL work is done
             sync_status["status"] = "Synced"
@@ -250,6 +252,8 @@ class GraphEmailMonitor:
 
             if sender.lower() not in authorized_list:
                 logger.info(f"   [BLOCKED: UNAUTHORIZED SENDER] '{raw_subject}' from {sender}.")
+                sync_status["skipped"] = f"Unauthorized Sender: {sender}"
+                sync_status["status"] = "Idle"
                 continue
 
             # 🛡️ GATE 1: STRICT SUBJECT FILTER (ELITE FINANCE ONLY)
@@ -265,12 +269,15 @@ class GraphEmailMonitor:
             subject_lower = raw_subject.lower()
             if not any(kw in subject_lower for kw in finance_keywords):
                 logger.info(f"   [BLOCKED: NON-FINANCE] '{raw_subject}' from {sender}.")
-                sync_status["skipped"] = raw_subject
+                sync_status["skipped"] = f"Non-Financial Content: {raw_subject}"
+                sync_status["status"] = "Idle"
                 continue
 
             # 🛡️ GATE 4: MANDATORY ATTACHMENT LOCK
             if not msg.get("hasAttachments", False):
                 logger.info(f"   [BLOCKED: NO ATTACHMENTS] '{raw_subject}' from {sender}.")
+                sync_status["skipped"] = f"No Attachments Found: {raw_subject}"
+                sync_status["status"] = "Idle"
                 continue
 
             # Save to central data store

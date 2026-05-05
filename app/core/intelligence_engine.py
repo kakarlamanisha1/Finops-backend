@@ -169,11 +169,11 @@ class IntelligenceEngine:
         master_df['Net_Profit_Percentage'] = np.where(master_df['Net_Revenue'] > 0, (master_df['Net_Profit'] / master_df['Net_Revenue']) * 100, 0)
         master_df['Expense_to_Rev_Percentage'] = np.where(master_df['Net_Revenue'] > 0, (master_df['Total_Expenses'] / master_df['Net_Revenue']) * 100, 50)
 
-        # Revenue Growth: rolling 30-day period-over-period comparison
-        # pct_change(30) gives: (today - 30_days_ago) / 30_days_ago * 100
+        # Revenue Growth: rolling period-over-period comparison
+        # pct_change(1) handles both monthly snapshots and daily series accurately.
         master_df['Revenue_Growth_Percentage'] = (
             master_df['Net_Revenue']
-            .pct_change(periods=30)
+            .pct_change(periods=1)
             .mul(100)
             .clip(-100, 200)   # Cap extreme outliers
             .fillna(0)

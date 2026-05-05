@@ -10,6 +10,7 @@ class MasterAggregator:
     def get_global_dashboard(self):
         """Fetches and merges all BU insights and forecasts into a single 'All BU' dataset."""
         bus = _db.get_all_bu_ids()
+        print(f" [Aggregator] Consolidating data for BUs: {bus}")
         
         all_insights = []
         all_forecasts = []
@@ -50,9 +51,11 @@ class MasterAggregator:
         if not df_forc.empty:
             df_global_forc = self._aggregate_dataframe(df_forc, "Projected")
             # Combine history + future
-            return pd.concat([df_global_ins, df_global_forc], ignore_index=True).to_dict(orient="records")
+            consolidated = pd.concat([df_global_ins, df_global_forc], ignore_index=True).to_dict(orient="records")
+            return consolidated, all_insights + all_forecasts
         
-        return df_global_ins.to_dict(orient="records")
+        consolidated = df_global_ins.to_dict(orient="records")
+        return consolidated, all_insights
 
     def _aggregate_dataframe(self, df, status):
         """Sums absolute metrics and recalculates global margins across BUs."""

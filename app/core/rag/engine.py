@@ -146,6 +146,8 @@ class RagEngine:
         q = query.lower()
         if "last 6 months" in q: return "\"Date\" >= CURRENT_DATE - INTERVAL '6 months'"
         if "last 3 months" in q: return "\"Date\" >= CURRENT_DATE - INTERVAL '3 months'"
+        if "last 2 weeks" in q: return "\"Date\" >= CURRENT_DATE - INTERVAL '14 days'"
+        if "this month" in q: return "EXTRACT(MONTH FROM \"Date\") = EXTRACT(MONTH FROM CURRENT_DATE) AND EXTRACT(YEAR FROM \"Date\") = EXTRACT(YEAR FROM CURRENT_DATE)"
         if "this year" in q: return "EXTRACT(YEAR FROM \"Date\") = EXTRACT(YEAR FROM CURRENT_DATE)"
         if "last year" in q: return "EXTRACT(YEAR FROM \"Date\") = EXTRACT(YEAR FROM CURRENT_DATE) - 1"
         return None
@@ -192,12 +194,22 @@ class RagEngine:
             return f"SELECT \"Date\", SUM(\"Net_Revenue\") as \"Net_Revenue\", SUM(\"Net_Cash_Flow\") as \"Net_Cash_Flow\" FROM group_insights_view WHERE \"bu_id\" {id_filter} {f'AND {time_filter}' if time_filter else ''} GROUP BY \"Date\" ORDER BY \"Date\" ASC"
 
         # 3. TRANSACTIONS (Modular Tables)
-        if "invoice" in q or "receivable" in q:
+        if "invoice" in q or "receivable" in q or "ar" in q:
+            if "aging" in q or "overdue" in q:
+                return templates["AR"] + " AND status = 'OVERDUE' LIMIT 20"
             return templates["AR"] + " LIMIT 15"
-        if "bill" in q or "payable" in q:
+            
+        if "bill" in q or "payable" in q or "ap" in q:
             return templates["AP"] + " LIMIT 15"
 
-        # 4. STANDARD METRICS (Aggregated)
+        # 4. SPECIALIZED CFO LOOKUPS
+        if "runway" in q or "cash position" in q:
+            return f"SELECT \"Date\", \"BU_Name\", \"Cash_Runway_Days\", \"Net_Cash_Flow\", \"Cash_Inflow\", \"Cash_Outflow\" FROM group_insights_view WHERE \"bu_id\" {id_filter} ORDER BY \"Date\" DESC LIMIT 1"
+
+        if "aging" in q:
+            return f"SELECT \"Date\", \"BU_Name\", \"AR_Aging_30\", \"AR_Aging_60\", \"AR_Aging_90\", \"DSO\" FROM group_insights_view WHERE \"bu_id\" {id_filter} ORDER BY \"Date\" DESC LIMIT 1"
+
+        # 5. STANDARD METRICS (Aggregated)
         if intent == "METRIC":
             return f"""
                 SELECT 
@@ -208,6 +220,7 @@ class RagEngine:
                     SUM("Payables") as "Payables",
                     SUM("Cash_Inflow") as "Cash_Inflow",
                     SUM("Cash_Outflow") as "Cash_Outflow",
+                    AVG("DSO") as "DSO",
                     MAX("Date") as "Date"
                 FROM group_insights_view 
                 WHERE "bu_id" {id_filter} {f'AND {time_filter}' if time_filter else ''}
@@ -219,6 +232,9 @@ class RagEngine:
             
         if intent == "DECISION":
             return f"SELECT * FROM recommendations WHERE \"bu_id\" {id_filter} ORDER BY priority DESC LIMIT 5"
+
+        if intent == "RISK":
+            return f"SELECT * FROM group_insights_view WHERE \"bu_id\" {id_filter} AND (\"is_anomaly\" = TRUE OR \"anomaly_score\" > 0.5) ORDER BY \"Date\" DESC LIMIT 5"
 
         # Default fallback
         return templates["SUMMARY"] + " LIMIT 10"
@@ -379,8 +395,9 @@ Question: {question}
         if best_match:
             return best_match[1]
                 
-        # 3. NO MATCH FOUND -> Avoid Hallucination
-        return "UNKNOWN"
+        # 3. FALLBACK TO GROUP (Instead of UNKNOWN)
+        # If no specific BU is mentioned, default to consolidated Group view
+        return "ZAMIL_GROUP"
 
     def _sanitize_data(self, data: Any) -> Any:
         from decimal import Decimal

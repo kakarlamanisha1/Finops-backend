@@ -144,7 +144,8 @@ class FinancialPipeline:
                 "date": r.get("Date"),
                 "target_revenue": self._safe_num(r.get("Target_Revenue")),
                 "target_ebitda": self._safe_num(r.get("Target_EBITDA")),
-                "target_cash": self._safe_num(r.get("Target_Cash"))
+                "target_cash": self._safe_num(r.get("Target_Cash")),
+                "_source_file": os.path.basename(source_file)
             })
         return records
 
@@ -158,7 +159,10 @@ class FinancialPipeline:
                 "date": r.get("Date"),
                 "amount": self._safe_num(r.get("Invoice_Amount") or r.get("Amount") or r.get("Amount Due") or r.get("Balance")),
                 "status": str(r.get("Status", "PENDING")).upper(),
-                "extra_data": json.dumps(self._clean_for_json({k: v for k, v in r.items() if k not in ["BU_ID", "BU_Name", "Date", "Amount", "Status"]}))
+                "extra_data": json.dumps(self._clean_for_json({
+                    **{k: v for k, v in r.items() if k not in ["BU_ID", "BU_Name", "Date", "Amount", "Status"]},
+                    "_source_file": os.path.basename(source_file)
+                }))
             })
         return records
 
@@ -171,7 +175,10 @@ class FinancialPipeline:
                 "amount": self._safe_num(r.get("Receipts (USD)") or r.get("Amount") or r.get("Total")),
                 "transaction_type": str(r.get("Transaction_Type", "INFLOW" if self._safe_num(r.get("Receipts (USD)")) > 0 else "OUTFLOW")).upper(),
                 "description": str(r.get("Bank Name") or r.get("Description", "Bank Transaction")),
-                "extra_data": json.dumps(self._clean_for_json({k: v for k, v in r.items() if k not in ["BU_ID", "BU_Name", "Date", "Amount"]}))
+                "extra_data": json.dumps(self._clean_for_json({
+                    **{k: v for k, v in r.items() if k not in ["BU_ID", "BU_Name", "Date", "Amount"]},
+                    "_source_file": os.path.basename(source_file)
+                }))
             })
         return records
 
@@ -185,7 +192,10 @@ class FinancialPipeline:
                 "date": r.get("Date"),
                 "amount": self._safe_num(r.get("Amount")),
                 "status": str(r.get("Status", "PENDING")).upper(),
-                "extra_data": json.dumps(self._clean_for_json({k: v for k, v in r.items() if k not in ["BU_ID", "BU_Name", "Date", "Amount"]}))
+                "extra_data": json.dumps(self._clean_for_json({
+                    **{k: v for k, v in r.items() if k not in ["BU_ID", "BU_Name", "Date", "Amount"]},
+                    "_source_file": os.path.basename(source_file)
+                }))
             })
         return records
 
@@ -207,6 +217,10 @@ class FinancialPipeline:
                 else:
                     entry_type = "DEBIT" # Conservative fallback for GL
             
+            # Preserve original description if available, otherwise fallback
+            raw_desc = str(r.get("Description") or r.get("description") or r.get("Remarks") or r.get("Memo") or "")
+            description = raw_desc if raw_desc else "GL Entry"
+            
             records.append({
                 "bu_id": r.get("BU_ID"),
                 "date": r.get("Date"),
@@ -214,8 +228,11 @@ class FinancialPipeline:
                 "account_name": account_name,
                 "amount": amount,
                 "entry_type": entry_type,
-                "description": f"GL Entry from {source_file}",
-                "extra_data": json.dumps(self._clean_for_json({k: v for k, v in r.items() if k not in ["BU_ID", "BU_Name", "Date", "Amount", "Entry_Type", "Account_Code", "Account_Name"]}))
+                "description": description,
+                "extra_data": json.dumps(self._clean_for_json({
+                    **{k: v for k, v in r.items() if k not in ["BU_ID", "BU_Name", "Date", "Amount", "Entry_Type", "Account_Code", "Account_Name", "Description", "description", "Remarks", "Memo"]},
+                    "_source_file": os.path.basename(source_file)
+                }))
             })
         return records
 
@@ -388,4 +405,4 @@ class FinancialPipeline:
 
     def list_available_bus(self) -> list:
         all_bus = db.list_bus()
-        return [bu for bu in all_bus if bu.lower() not in ('finsight_general', 'global_ingestion')]
+        return [bu for bu in all_bus if bu.lower() not in ('finsight_general', 'global_ingestion', 'zamil_group', 'zamil group')]

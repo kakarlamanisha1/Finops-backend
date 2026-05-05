@@ -3,6 +3,7 @@ import psycopg2
 from psycopg2.extras import RealDictCursor
 import json
 import logging
+import re
 from typing import List, Dict, Any
 import contextlib
 from dotenv import load_dotenv
@@ -217,7 +218,8 @@ class DatabaseManager:
                         entry_type VARCHAR(20), -- DEBIT / CREDIT
                         description TEXT,
                         extra_data JSONB,
-                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        CONSTRAINT gl_unique UNIQUE (bu_id, date, account_code, amount, entry_type, description)
                     )
                 """)
 
@@ -269,6 +271,20 @@ class DatabaseManager:
                         CONSTRAINT cash_unique UNIQUE (bu_id, date, amount, description)
                     )
                 """)
+
+                # 7b. Migration: Ensure unique constraints exist for existing tables
+                try:
+                    cur.execute("ALTER TABLE gl_entries ADD CONSTRAINT gl_unique UNIQUE (bu_id, date, account_code, amount, entry_type, description)")
+                except: conn.rollback()
+                try:
+                    cur.execute("ALTER TABLE ar_transactions ADD CONSTRAINT ar_unique UNIQUE (bu_id, invoice_number, date, amount)")
+                except: conn.rollback()
+                try:
+                    cur.execute("ALTER TABLE ap_transactions ADD CONSTRAINT ap_unique UNIQUE (bu_id, bill_number, date, amount)")
+                except: conn.rollback()
+                try:
+                    cur.execute("ALTER TABLE cash_transactions ADD CONSTRAINT cash_unique UNIQUE (bu_id, date, amount, description)")
+                except: conn.rollback()
 
                 # 8. Global Serving Tables (New Unified Architecture)
                 ana_cols_list = []
@@ -600,29 +616,53 @@ class DatabaseManager:
             conn.close()
 
     def resolve_bu_id(self, bu_name: str) -> str:
-        """Finds an existing BU_ID or auto-creates one (e.g. BU006)."""
+        """
+        Enterprise-Grade BU Resolution:
+        1. Normalizes names (Zamil Construction -> Zamil_Construction)
+        2. Checks if input is already a known ID (BU001)
+        3. Checks if name matches a known BU_Name
+        4. Auto-creates a new stable ID if no match found
+        """
         if not bu_name or str(bu_name).lower() in ["null", "none", "nan", "", "n/a"]:
             return "ZAMIL_GROUP"
         
-        clean_name = bu_name.strip()
+        if str(bu_name).lower() == "all bu":
+            return "All BU"
+        
+        # Normalize: Spaces to Underscores, Trim, etc.
+        clean_name = str(bu_name).strip().replace(" ", "_")
+        
         try:
             with self._conn() as conn:
                 with conn.cursor() as cur:
-                    # 1. Look for existing
-                    cur.execute("SELECT bu_id FROM dim_business_units WHERE bu_name = %s", (clean_name,))
+                    # [GATE 1] Exact ID Match (Input is already 'BU001')
+                    cur.execute("SELECT bu_id FROM dim_business_units WHERE bu_id = %s", (clean_name,))
                     row = cur.fetchone()
                     if row: return row[0]
-                    
-                    # 2. Generate New ID
+
+                    # [GATE 2] Case-Insensitive Name Match
+                    cur.execute("SELECT bu_id FROM dim_business_units WHERE LOWER(bu_name) = LOWER(%s) OR LOWER(bu_name) = LOWER(%s)", 
+                                (clean_name, clean_name.replace("_", " ")))
+                    row = cur.fetchone()
+                    if row: return row[0]
+
+                    # [GATE 4] NEW ENTITY CREATION
+                    # Generate New ID
                     cur.execute("SELECT bu_id FROM dim_business_units WHERE bu_id LIKE 'BU%' ORDER BY bu_id DESC LIMIT 1")
                     last_id = cur.fetchone()
                     if last_id:
-                        num = int(last_id[0].replace("BU", "")) + 1
+                        num_part = re.sub(r'\D', '', last_id[0])
+                        num = int(num_part) + 1 if num_part else 1
                         new_id = f"BU{num:03d}"
                     else:
                         new_id = "BU001"
                     
-                    # 3. Auto-Insert (Defaulting to Group Level 1)
+                    # Ensure ZAMIL_GROUP root exists
+                    try:
+                        cur.execute("INSERT INTO dim_business_units (bu_id, bu_name) VALUES ('ZAMIL_GROUP', 'Zamil Group') ON CONFLICT DO NOTHING")
+                    except: pass
+                    
+                    # Auto-Insert
                     cur.execute("""
                         INSERT INTO dim_business_units (bu_id, bu_name, parent_bu_id, level)
                         VALUES (%s, %s, 'ZAMIL_GROUP', 1)
