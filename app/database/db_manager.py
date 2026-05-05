@@ -64,14 +64,21 @@ class DatabaseManager:
         if self._initialized:
             return
         
-        self.host = os.getenv("POSTGRES_HOST")
+        # Docker-aware host resolution
+        env_host = os.getenv("POSTGRES_HOST")
+        if env_host == "localhost" or not env_host:
+            # If we are in Docker, 'localhost' won't work. Fallback to service name.
+            self.host = "finops-db"
+        else:
+            self.host = env_host
+
         self.db_name = os.getenv("POSTGRES_DB")
         self.user = os.getenv("POSTGRES_USER")
         self.password = os.getenv("POSTGRES_PASSWORD")
-        self.port = os.getenv("POSTGRES_PORT")
+        self.port = os.getenv("POSTGRES_PORT") or "5432"
 
-        if not self.host:
-            logger.error(" [!] POSTGRES_HOST is missing in .env. Connectivity will fail.")
+        if not os.getenv("POSTGRES_HOST"):
+            logger.warning(" [!] POSTGRES_HOST was missing. Defaulting to 'finops-db' for Docker compatibility.")
         
         self._init_db()
         self._initialized = True
