@@ -4,7 +4,7 @@ fastapi
 uvicorn
 python-multipart
 scikit-learn
-prophet
+# prophet
 statsmodels
 apscheduler
 python-dotenv
