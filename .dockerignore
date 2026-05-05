@@ -1,38 +1,31 @@
 # Git
 .git
 .gitignore
-.gitattributes
 
-# Environments & Secrets
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
 .env
 .venv
 venv/
 ENV/
-env/
-*mail/
-# Cache & Compiled code
-__pycache__/
-*.py[cod]
-*$py.class
 
-# IDE & OS Files
-.vscode/
-.idea/
-.DS_Store
-Thumbs.db
+# Data & Logs (Crucial for production space)
+data/uploads/*
+data/attachments/*
+data/temp_images/*
+*.log
+finops_engine.log
 
-# Project Specific (Paths we don't want copied into the API container)
-data/
-logs/
+# Docker & Meta
+Dockerfile
+docker-compose.yml
+.dockerignore
+.gitattributes
+TECHNICAL_BLUEPRINT.md
+FINSIGHT_TECHNICAL_BLUEPRINT.md
+walkthrough.md
 scratch/
-
-# Python packaging/distribution
-build/
-develop-eggs/
-dist/
-downloads/
-eggs/
-.eggs/
-*.egg-info/
-.installed.cfg
-*.egg
+scripts/
+tests/
