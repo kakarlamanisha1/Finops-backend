@@ -1,5 +1,5 @@
 version: '3.8'
-
+ 
 services:
   # Database Service
   finops-db:
@@ -15,27 +15,28 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      test: [ "CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}" ]
       interval: 5s
       timeout: 5s
       retries: 5
-
+ 
   # Redis Cache Service
   finops-redis:
     image: redis:alpine
     container_name: finops-redis
+    command: redis-server --requirepass ${REDIS_PASSWORD:-password123}
     restart: always
     ports:
       - "6379:6379"
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: [ "CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-password123}", "ping" ]
       interval: 5s
       timeout: 5s
       retries: 5
-
+ 
   # Backend Intelligence Engine
   finops-backend:
-    build: 
+    build:
       context: .
       dockerfile: Dockerfile
     container_name: finops-backend
@@ -54,6 +55,8 @@ services:
       - ./finops_engine.log:/app/finops_engine.log
     environment:
       - PYTHONUNBUFFERED=1
-
+ 
 volumes:
   postgres_data:
+ 
+ 
